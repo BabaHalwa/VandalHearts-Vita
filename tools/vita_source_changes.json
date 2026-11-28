@@ -1,0 +1,409 @@
+[
+  {
+    "path": "src/core/engine.c",
+    "upstream_sha256": "6c2617bd14c7ed5804e043ef85b386b23f3496cee8696d9b4ac9994c42096530",
+    "vita_sha256": "0733cada87b67972dc88511afcb3f378db0fff9d499e88bcbc59b8a61aa48c8a",
+    "edits": [
+      [
+        12,
+        12,
+        "#ifdef PC_PORT\n#include \"pc_profile.h\"\n#endif\n"
+      ],
+      [
+        25,
+        25,
+        "#ifdef PC_PORT\n   PcProfileTime audioStart = PC_PROFILE_START();\n#endif\n"
+      ],
+      [
+        26,
+        26,
+        "#ifdef PC_PORT\n   PC_PROFILE_END(PCP_AUDIO, audioStart);\n#endif\n#ifdef VH_VITA_DIAGNOSTICS\n   PcProfileTime logicStart = PC_PROFILE_START();\n#endif\n"
+      ],
+      [
+        70,
+        70,
+        "#ifdef VH_VITA_DIAGNOSTICS\n   PC_PROFILE_END(PCP_LOGIC, logicStart);\n#endif\n"
+      ],
+      [
+        551,
+        552,
+        "}\n"
+      ]
+    ]
+  },
+  {
+    "path": "src/core/graphics.c",
+    "upstream_sha256": "ceeeb53c0f2c9ca1ba529d06c8e970fd602a662f2de24329bcf814566972cc76",
+    "vita_sha256": "27a9c217ad8c6a13f75effe164b10a9f16302b8f10bbb04ed4115b9c1d16f351",
+    "edits": [
+      [
+        1,
+        1,
+        "#ifdef VH_VITA_DIAGNOSTICS\n#include \"pc_profile.h\"\n#endif\n"
+      ],
+      [
+        926,
+        926,
+        "#ifdef VH_VITA_DIAGNOSTICS\n   PcProfileTime maskStart = PC_PROFILE_START();\n#endif\n"
+      ],
+      [
+        1159,
+        1159,
+        "#ifdef VH_VITA_DIAGNOSTICS\n   PC_PROFILE_END(PCP_MASK_EFFECT, maskStart);\n#endif\n"
+      ]
+    ]
+  },
+  {
+    "path": "src/core/main.c",
+    "upstream_sha256": "b5d6082ad0f9cb1f6e4a8cc36daabed8e94204745646c4e02aad0a6492f1beb3",
+    "vita_sha256": "d9dc0e5e90455c8b700929be4e45a796488fae1f7c3f930037515a6d6b899f34",
+    "edits": [
+      [
+        1,
+        1,
+        "#ifdef PC_PORT\n#include \"pc_profile.h\"\n#endif\n"
+      ],
+      [
+        49,
+        49,
+        "      PcProfileTime profileStart = PC_ProfileBeginFrame();\n      int profileMovie = gState.primary == STATE_MOVIE;\n"
+      ],
+      [
+        55,
+        55,
+        "#ifdef VH_VITA_DIAGNOSTICS\n      PC_PROFILE_END(PCP_LOGIC, profileStart);\n#endif\n"
+      ],
+      [
+        56,
+        56,
+        "#ifdef PC_PORT\n      PC_ProfileFrame(profileStart, profileMovie);\n#endif\n"
+      ]
+    ]
+  },
+  {
+    "path": "platform/pc/src/libcd.c",
+    "upstream_sha256": "b1ca56b45490464154cfb883dc96d0d578c0607e83eb61a3546a3b48ea2010f1",
+    "vita_sha256": "9db50db43f8dddff22de180708f6b74f109b2f92ea0c220e724fc5c8b5a20835",
+    "edits": [
+      [
+        10,
+        10,
+        "#include \"pc_profile.h\"\n"
+      ],
+      [
+        12,
+        12,
+        "#include \"pc_vita_log.h\"\n#ifdef VH_VITA_H264\n#include \"pc_vita_video.h\"\n#endif\n"
+      ],
+      [
+        57,
+        58,
+        "#ifdef VH_VITA_H264\nstatic int s_movieAv;\n#endif\nstatic void MovieHdClose(void) {\n    if (s_movieHd) {\n        PC_HdVideoClose();\n        s_movieHd = 0;\n    }\n#ifdef VH_VITA_H264\n    if (s_movieAv) {\n        PC_VitaVideoClose();\n        s_movieAv = 0;\n    }\n#endif\n    s_movieHdLBA = -1;\n}\n"
+      ],
+      [
+        363,
+        363,
+        "#ifdef VH_VITA_DIAGNOSTICS\n    if (g_pcAudioBypass && !s_movieActive) return;\n#endif\n    PcProfileTime xaPump = PC_PROFILE_START();\n"
+      ],
+      [
+        367,
+        368,
+        "        int remaining = target - PC_XaQueuedBuffers();\n        while (remaining > 0 && guard++ < XA_MAX_SECTORS_PER_PUMP) {\n"
+      ],
+      [
+        370,
+        372,
+        "            /* No other disc reader runs inside this pump. Seek only to the\n             * first sector, and stream consecutive raw sectors from there. */\n            PcProfileTime io = PC_PROFILE_START();\n            int readable = (guard != 1 || fseek(s_disc, off, SEEK_SET) == 0) &&\n                fread(raw, 1, SECTOR_RAW_SIZE, s_disc) == (size_t)SECTOR_RAW_SIZE;\n            PC_PROFILE_END(PCP_XA_IO, io);\n            if (!readable) {\n"
+      ],
+      [
+        386,
+        387,
+        "            if (queued) { s_xaMatchedYet = 1; remaining--; }\n"
+      ],
+      [
+        400,
+        400,
+        "    PC_PROFILE_END(PCP_XA_PUMP, xaPump);\n"
+      ],
+      [
+        555,
+        555,
+        "#ifdef VH_VITA_H264\n        if (s_movieActive && s_movieBaseLBA == s_targetLBA) return 0;\n#endif\n"
+      ],
+      [
+        574,
+        576,
+        "        PC_MovieSubsOpen(s_movieBaseLBA);\n        MovieHdClose();\n#ifdef VH_VITA_H264\n        if (!PC_MovieSubsLoaded()) s_movieAv = PC_VitaVideoOpen(s_movieBaseLBA);\n        if (!s_movieAv)\n#endif\n            MovieHdTryOpen(s_movieBaseLBA);\n"
+      ],
+      [
+        632,
+        632,
+        "#ifdef VH_VITA_H264\n    if (s_movieAv) {\n        if (PC_VitaVideoStep(frameNo)) return;\n        PC_LOG(\"[h264] returning to MDEC at frame %d\\n\", frameNo);\n        MovieHdClose();\n    }\n#endif\n"
+      ],
+      [
+        644,
+        644,
+        "    PcProfileTime profileStart = PC_PROFILE_START();\n    if (fseek(s_disc, lba * (int)SECTOR_RAW_SIZE, SEEK_SET) != 0)\n        CdFatalCorrupt(lba, \"is missing mid-movie (could not seek to the video sector)\");\n"
+      ],
+      [
+        645,
+        647,
+        "        if (fread(sec, 1, SECTOR_RAW_SIZE, s_disc) != SECTOR_RAW_SIZE) {\n"
+      ],
+      [
+        668,
+        668,
+        "    PC_PROFILE_END(PCP_SECTOR_READ, profileStart);\n"
+      ],
+      [
+        670,
+        671,
+        "        int decoded;\n        profileStart = PC_PROFILE_START();\n        decoded = PC_MdecDecodeBS(s_movieBs, bsLen, w, h, s_movieFb);\n        PC_PROFILE_END(PCP_MDEC_DECODE, profileStart);\n        if (decoded == 0)\n"
+      ]
+    ]
+  },
+  {
+    "path": "platform/pc/src/pc_balance.c",
+    "upstream_sha256": "30a47675110230e4cbc13731c878dec5de082d2b71d92b6009d5e484ed3c3385",
+    "vita_sha256": "8979fa20f62af9b70ed4f09bceadb53b9623c8eff4792f49494dee7435841446",
+    "edits": [
+      [
+        17,
+        17,
+        "\n#ifndef PATH_MAX\n#define PATH_MAX 4096\n#endif\n"
+      ]
+    ]
+  },
+  {
+    "path": "platform/pc/src/pc_raster.c",
+    "upstream_sha256": "3e7c89730bf491c25403029b50fe768ca96685f0dafd559520d732d2eb268ebf",
+    "vita_sha256": "d1e06d651531841020efb9df6095613d9bff7b869e1529e06c7c6350eab19d96",
+    "edits": [
+      [
+        13,
+        13,
+        "#ifdef VH_VITA_GPU\n#include \"pc_vita_gpu.h\"\n#endif\n#include \"pc_profile.h\"\n"
+      ],
+      [
+        23,
+        23,
+        "#ifdef __vita__\n#define HIRES_MAXSCALE 1\n#else\n"
+      ],
+      [
+        24,
+        24,
+        "#endif\n"
+      ],
+      [
+        71,
+        73,
+        "#ifdef VH_VITA_GPU\nunsigned short (*PC_GpuVramRaw(void))[VRAM_W] { return s_vram; }\n#endif\nunsigned short (*PC_GpuVram(void))[VRAM_W] {\n#ifdef VH_VITA_GPU\n    PC_VitaGpuAccess(NULL, 0);\n#endif\n    return s_vram;\n}\nconst void *PC_GpuVramBytes(size_t *n) { *n = sizeof(s_vram); return PC_GpuVram(); }\n"
+      ],
+      [
+        238,
+        243,
+        "typedef struct {\n    int pageX, pageY, depth;\n    const unsigned short *palette;\n    int keepU, keepV, setU, setV;\n} TextureSampler;\n"
+      ],
+      [
+        244,
+        247,
+        "static TextureSampler PrepareSampler(const RenderCtx *rc, int tpage, int clut) {\n    TextureSampler sampler;\n    TPageOrigin(tpage, &sampler.pageX, &sampler.pageY, &sampler.depth);\n    sampler.palette = &s_vram[(clut >> 6) & 0x1ff][(clut & 0x3f) * 16];\n    sampler.keepU = ~(rc->twMaskX * 8);\n    sampler.keepV = ~(rc->twMaskY * 8);\n    sampler.setU = (rc->twOffX & rc->twMaskX) * 8;\n    sampler.setV = (rc->twOffY & rc->twMaskY) * 8;\n    return sampler;\n}\n"
+      ],
+      [
+        248,
+        262,
+        "static inline unsigned short SampleTexture(const TextureSampler *sampler, int u, int v) {\n    const unsigned short *row;\n    u = (u & sampler->keepU) | sampler->setU;\n    v = (v & sampler->keepV) | sampler->setV;\n    row = &s_vram[sampler->pageY + v][sampler->pageX];\n    if (sampler->depth == 0)\n        return sampler->palette[(row[u >> 2] >> ((u & 3) * 4)) & 0xf];\n    if (sampler->depth == 1)\n        return sampler->palette[(row[u >> 1] >> ((u & 1) * 8)) & 0xff];\n    return row[u];\n"
+      ],
+      [
+        276,
+        277,
+        "    int r, g, bcol, textured, semiTrans, abr, neutral;\n"
+      ],
+      [
+        278,
+        278,
+        "    TextureSampler sampler;\n"
+      ],
+      [
+        279,
+        279,
+        "    PcRasterSpan emit;\n    void *emitArg;\n"
+      ],
+      [
+        297,
+        297,
+        "typedef struct { long long dx[2], dy[2]; } DdaUvGradient;\n\nstatic unsigned DdaAnchor(const int x[3]) {\n    if (x[1] <= x[0]) return x[2] <= x[1] ? 2 : 1;\n    return x[2] < x[0] ? 2 : 0;\n}\n\nstatic DdaUvGradient DdaGradient(const int x[3], const int y[3], const int u[3], const int v[3],\n                                long long det) {\n    DdaUvGradient step;\n    const int *axes[] = {u, v};\n    for (int axis = 0; axis < 2; ++axis) {\n        const int *t = axes[axis];\n        long long a = (long long)t[1] - t[0], b = (long long)t[2] - t[1];\n        step.dx[axis] = (a * (y[2] - y[1]) - b * (y[1] - y[0])) * PC_RASTER_UV_ONE / det;\n        step.dy[axis] = ((x[1] - x[0]) * b - (x[2] - x[1]) * a) * PC_RASTER_UV_ONE / det;\n    }\n    return step;\n}\n\nint PC_RasterTriangleUv(const RVert v[3], long long uv[3][2]) {\n    int x[] = {v[0].x, v[1].x, v[2].x}, y[] = {v[0].y, v[1].y, v[2].y};\n    int u[] = {v[0].u, v[1].u, v[2].u}, t[] = {v[0].v, v[1].v, v[2].v};\n    long long det = (long long)(x[1] - x[0]) * (y[2] - y[1])\n                  - (long long)(x[2] - x[1]) * (y[1] - y[0]);\n    if (!det) return 0;\n    unsigned anchor = DdaAnchor(x);\n    DdaUvGradient step = DdaGradient(x, y, u, t, det);\n    long long seed[] = {u[anchor] * (long long)PC_RASTER_UV_ONE + PC_RASTER_UV_ONE / 2,\n                        t[anchor] * (long long)PC_RASTER_UV_ONE + PC_RASTER_UV_ONE / 2};\n    for (int j = 0; j < 3; ++j)\n        for (int axis = 0; axis < 2; ++axis)\n            uv[j][axis] = seed[axis] + step.dx[axis] * (x[j] - x[anchor])\n                                    + step.dy[axis] * (y[j] - y[anchor]);\n    return 1;\n}\n\n"
+      ],
+      [
+        322,
+        322,
+        "    if (cx->emit) {\n        cx->emit(cx->emitArg, current_x, y, width, uv.u, uv.v, cx->step.dudx, cx->step.dvdx);\n        return;\n    }\n"
+      ],
+      [
+        323,
+        323,
+        "    static unsigned profileSpans;\n    int sampleX = PC_PROFILE_DETAIL() && !cx->rc->target ?\n                      current_x + (int)(profileSpans++ & 63u) : -1;\n    unsigned short *pixel = cx->rc->target ?\n        s_hires + (size_t)y * VRAM_W * cx->rc->scale + current_x : s_vram[y] + current_x;\n    int dither = cx->rc->dither;\n    unsigned short flat = cx->textured || dither ? 0 : PackColor(cx->r, cx->g, cx->bcol);\n"
+      ],
+      [
+        324,
+        324,
+        "        unsigned short color = flat;\n        int draw = 1, semi = cx->semiTrans;\n"
+      ],
+      [
+        325,
+        326,
+        "            int su = dda_getu(&uv), sv = dda_getv(&uv);\n"
+      ],
+      [
+        327,
+        327,
+        "            PcProfileTime sampleStart = current_x == sampleX ? PC_PROFILE_START() : 0;\n"
+      ],
+      [
+        343,
+        344,
+        "            } else { texel = SampleTexture(&cx->sampler, su, sv); draw = (texel != 0); }\n            PC_PROFILE_END(PCP_TEXTURE, sampleStart);\n"
+      ],
+      [
+        345,
+        351,
+        "                semi = semi && (texel & 0x8000);\n                if (cx->neutral) {\n                    color = texel & 0x7fff;\n                } else {\n                    int tr, tg, tb;\n                    UnpackColor(texel, &tr, &tg, &tb);\n                    tr = (tr * cx->r) / 128; tg = (tg * cx->g) / 128; tb = (tb * cx->bcol) / 128;\n                    color = dither ? PackColorG1Front(tr, tg, tb, current_x, y) : PackColor(tr, tg, tb);\n                }\n"
+      ],
+      [
+        352,
+        357,
+        "            uv.u += cx->step.dudx;\n            uv.v += cx->step.dvdx;\n        } else if (dither) {\n            color = PackColorG1Front(cx->r, cx->g, cx->bcol, current_x, y);\n        }\n        if (draw) {\n            if (semi) {\n                PcProfileTime blendStart = current_x == sampleX ? PC_PROFILE_START() : 0;\n                *pixel = BlendG1(color | 0x8000u, *pixel, cx->abr, cx->textured);\n                PC_PROFILE_END(PCP_BLEND, blendStart);\n            } else {\n                *pixel = color;\n            }\n"
+      ],
+      [
+        359,
+        360,
+        "        pixel++;\n"
+      ],
+      [
+        392,
+        393,
+        "                            int textured, int tpage, int clut, int semiTrans, int abr, int flat2d,\n                            PcRasterSpan emit, void *emitArg) {\n"
+      ],
+      [
+        402,
+        404,
+        "        vx[i] = rv[i].x * S + ox; vy[i] = rv[i].y * S + oy;\n        vu[i] = rv[i].u;          vv[i] = rv[i].v;\n"
+      ],
+      [
+        405,
+        406,
+        "    if (textured && !emit && HdRegionCount()) {   /* HD pack: per-triangle UV bbox -> dump reference and/or resolve replaced region */\n"
+      ],
+      [
+        440,
+        443,
+        "    unsigned tl = 1u << DdaAnchor(vx);\n"
+      ],
+      [
+        475,
+        476,
+        "    cx.semiTrans = semiTrans; cx.abr = abr;\n    cx.neutral = !rc->dither && r == 128 && g == 128 && bcol == 128;\n"
+      ],
+      [
+        478,
+        478,
+        "    if (cx.clipL < 0) cx.clipL = 0;\n    if (cx.clipT < 0) cx.clipT = 0;\n    if (cx.clipR >= VRAM_W * S) cx.clipR = VRAM_W * S - 1;\n    if (cx.clipB >= VRAM_H * S) cx.clipB = VRAM_H * S - 1;\n"
+      ],
+      [
+        479,
+        479,
+        "    cx.emit = emit;\n    cx.emitArg = emitArg;\n"
+      ],
+      [
+        490,
+        499,
+        "        if (!emit) cx.sampler = PrepareSampler(rc, tpage, clut);\n        DdaUvGradient step = DdaGradient(vx, vy, vu, vv, det);\n        cx.step.dudx = (unsigned)step.dx[0] << DDA_APOST;\n        cx.step.dvdx = (unsigned)step.dx[1] << DDA_APOST;\n        cx.step.dudy = (unsigned)step.dy[0] << DDA_APOST;\n        cx.step.dvdy = (unsigned)step.dy[1] << DDA_APOST;\n"
+      ],
+      [
+        518,
+        518,
+        "void PC_RasterTriangleSpans(const RenderCtx *ctx, RVert a, RVert b, RVert c,\n                            PcRasterSpan emit, void *arg) {\n    FillTriangleDDA(ctx, a, b, c, 128, 128, 128, 1, 0, 0, 0, 0, 0, emit, arg);\n}\n\n"
+      ],
+      [
+        523,
+        524,
+        "    if (AccurateEnabled()) { FillTriangleDDA(rc, a, b, c, r, g, bcol, textured, tpage, clut, semiTrans, abr, flat2d, NULL, NULL); return; }\n"
+      ],
+      [
+        529,
+        529,
+        "    TextureSampler sampler;\n"
+      ],
+      [
+        534,
+        538,
+        "    minX = a.x < b.x ? (a.x < c.x ? a.x : c.x) : (b.x < c.x ? b.x : c.x);\n    maxX = a.x > b.x ? (a.x > c.x ? a.x : c.x) : (b.x > c.x ? b.x : c.x);\n    minY = a.y < b.y ? (a.y < c.y ? a.y : c.y) : (b.y < c.y ? b.y : c.y);\n    maxY = a.y > b.y ? (a.y > c.y ? a.y : c.y) : (b.y > c.y ? b.y : c.y);\n"
+      ],
+      [
+        544,
+        545,
+        "    area = (double)(b.x - a.x) * (c.y - a.y) - (double)(b.y - a.y) * (c.x - a.x);\n"
+      ],
+      [
+        546,
+        546,
+        "    if (textured) sampler = PrepareSampler(rc, tpage, clut);\n"
+      ],
+      [
+        559,
+        560,
+        "                unsigned short texel = SampleTexture(&sampler, u, v);\n"
+      ],
+      [
+        574,
+        574,
+        "    PcProfileTime timer = PC_PROFILE_DETAIL() && !rc->target ? PC_PROFILE_START() : 0;\n"
+      ],
+      [
+        575,
+        582,
+        "     * axis-aligned screen rectangle. Only the supersampling bias uses this distinction. */\n    int flat2d = 0;\n    if (rc->target && rc->scale > 1) {\n        int ndx = 1 + (v1.x != v0.x) + (v2.x != v0.x && v2.x != v1.x) +\n                  (v3.x != v0.x && v3.x != v1.x && v3.x != v2.x);\n        int ndy = 1 + (v1.y != v0.y) + (v2.y != v0.y && v2.y != v1.y) +\n                  (v3.y != v0.y && v3.y != v1.y && v3.y != v2.y);\n        flat2d = ndx == 2 && ndy == 2;\n    }\n"
+      ],
+      [
+        584,
+        584,
+        "    PC_PROFILE_END(PCP_RASTER, timer);\n"
+      ],
+      [
+        589,
+        589,
+        "    PcProfileTime timer = PC_PROFILE_DETAIL() && !rc->target ? PC_PROFILE_START() : 0;\n"
+      ],
+      [
+        599,
+        599,
+        "    if (minX < 0) minX = 0;\n    if (minY < 0) minY = 0;\n    if (maxX > VRAM_W * S) maxX = VRAM_W * S;\n    if (maxY > VRAM_H * S) maxY = VRAM_H * S;\n"
+      ],
+      [
+        600,
+        603,
+        "    for (y = minY; y < maxY; y++) {\n        unsigned short *row = rc->target ? s_hires + (size_t)y * VRAM_W * S : s_vram[y];\n        for (x = minX; x < maxX; x++) row[x] = c;\n    }\n    PC_PROFILE_END(PCP_RASTER, timer);\n"
+      ],
+      [
+        610,
+        610,
+        "    int xEnd = x0 + w < VRAM_W ? x0 + w : VRAM_W;\n    int yEnd = y0 + h < VRAM_H ? y0 + h : VRAM_H;\n"
+      ],
+      [
+        611,
+        614,
+        "    for (y = y0 < 0 ? 0 : y0; y < yEnd; y++)\n        for (x = x0 < 0 ? 0 : x0; x < xEnd; x++) s_vram[y][x] = c;\n"
+      ],
+      [
+        677,
+        677,
+        "#ifdef __vita__\n    return 1;\n#else\n"
+      ],
+      [
+        687,
+        687,
+        "#endif\n"
+      ]
+    ]
+  }
+]

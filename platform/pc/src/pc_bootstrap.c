@@ -1,0 +1,1069 @@
+/* PC-only startup glue: mounts the disc image and opens the game window before the game's own
+ * main() (src/core/main.c) runs, using __attribute__((constructor)) since real hardware needs no
+ * such step. See docs/pc-port/bootstrap.md, "Constructor order". */
+#define _GNU_SOURCE           /* REG_EIP/REG_EAX greg indices in <ucontext.h> (see NULL-read fixup) */
+#include "pc_vita_log.h"
+#include "pc_gpu_internal.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <limits.h>
+#include <stdint.h>
+#include <dirent.h>           /* opendir/readdir -- disc-image auto-detect (portable; MinGW provides it) */
+
+#if defined(__vita__)
+#include <errno.h>
+#include <psp2/io/fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define VITA_DATA_DIR "ux0:data/vandalhearts"
+#elif defined(_WIN32)
+/* Windows (MinGW-w64): VirtualAlloc reserves the fixed PSX RAM ranges and VirtualProtect (over the
+ * PE sections) remaps .rodata; there is no POSIX signal/backtrace/mmap path and no low-address
+ * instruction emulation -- Windows relies on source-level PC_PORT guards. */
+#include <windows.h>          /* VirtualAlloc, VirtualProtect, GetModuleHandle, PE headers, GetModuleFileNameA */
+#else
+#include <unistd.h>
+#include <sys/mman.h>
+#include <signal.h>
+#include <execinfo.h>
+#if (defined(__i386__) || defined(__x86_64__)) && !defined(__APPLE__)
+#include <ucontext.h>         /* Linux x86 ucontext_t/REG_* -- NULL/.rodata fault fixups */
+#endif
+#include <fcntl.h>            /* open() for the null-read log */
+#endif
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>      /* _NSGetExecutablePath, main image header and slide */
+#include <mach-o/loader.h>    /* Mach-O segment and section layouts */
+#include <mach/vm_prot.h>
+#endif
+
+#include "pc_platform.h"
+#include "pc_profile.h"
+
+#define SCREEN_WIDTH 320  /* matches include/common.h's SCREEN_WIDTH/HEIGHT */
+#define SCREEN_HEIGHT 240
+
+/* Decompiled code bakes literal PS1 RAM addresses in as scratch buffers (e.g. src/core/cd.c's
+ * gSoundSets, `(void *)0x80140878`); reserving the real 2MB KUSEG range makes each one valid memory.
+ * See docs/pc-port/bootstrap.md, "Reserving the PSX RAM ranges". */
+#define PSX_RAM_BASE ((void *)0x80000000UL)
+#define PSX_RAM_SIZE (2 * 1024 * 1024)
+
+/* PS1 Scratchpad RAM (psx-spx iomap.md: 1F800000h, 400h bytes of "fast RAM") -- a second fixed
+ * region, used by src/maps/unpack.c's UnpackMapFileData as a 1KB dictionary
+ * (`pCache = (u8 *)0x1f800000`, indexed up to `cacheOfs & 0x3ff`). */
+#define PSX_SCRATCHPAD_BASE ((void *)0x1f800000UL)
+#define PSX_SCRATCHPAD_SIZE 0x400
+
+/* On PS1, KUSEG address 0 mirrors the same 2MB RAM as 0x80000000 (psx-spx memorymap.md), so a
+ * transient NULL dereference (e.g. field.c's BattleMgr reading `unitSprite->x1` a frame early) is
+ * harmless there. Address 0 is NOT mapped here (Linux vm.mmap_min_addr); see docs/memory-safety.md. */
+#define PSX_NULL_MIRROR_BASE ((void *)0x00000000UL)
+#define PSX_NULL_MIRROR_SIZE PSX_RAM_SIZE
+
+#if !defined(__APPLE__) && !defined(__vita__)
+static int ReservePsxMemory(void *base, size_t size, const char *label) {
+#if defined(_WIN32)
+    /* Win32 has no mmap: VirtualAlloc the fixed low address directly. Both PSX ranges sit in the
+     * low 2GB of Win64's user space and are normally free; if one is taken, VirtualAlloc returns
+     * NULL or a different address and this warns + continues, like the POSIX branch. */
+    void *p = VirtualAlloc(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (p == NULL || p != base) {
+        fprintf(stderr, "PC_Bootstrap: could not reserve %s at %p (%s) -- "
+                        "hardcoded scratch-buffer addresses in already-decompiled code "
+                        "will crash if used\n",
+                label, base, p == NULL ? "VirtualAlloc failed" : "got a different address");
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+        return 0;
+    }
+    fprintf(stderr, "PC_Bootstrap: reserved %s at %p (%zu bytes)\n", label, p, size);
+    return 1;
+#else
+    void *p = mmap(base, size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED || p != base) {
+        fprintf(stderr, "PC_Bootstrap: could not reserve %s at %p (%s) -- "
+                        "hardcoded scratch-buffer addresses in already-decompiled code "
+                        "will crash if used\n",
+                label, base, p == MAP_FAILED ? "mmap failed" : "got a different address");
+        return 0;
+    }
+    fprintf(stderr, "PC_Bootstrap: reserved %s at %p (%zu bytes)\n", label, p, size);
+#ifdef __SANITIZE_ADDRESS__
+    /* ASan's shadow memory doesn't cover a raw mmap() outside its allocator hooks -- without this,
+     * every write into this valid region reports as an "unknown-crash" false positive. */
+    void __asan_unpoison_memory_region(void *, size_t);
+    __asan_unpoison_memory_region(p, size);
+#endif
+    return 1;
+#endif /* _WIN32 */
+}
+#endif
+
+#ifndef VH_UNIFIED
+__attribute__((constructor))
+#endif
+/* Non-static: the unified binary's pc_region_main.c calls the (prefix-renamed) pieces explicitly,
+ * in the same order the constructors run here. */
+void PC_ReservePsxRam(void) {
+#if defined(__APPLE__) || defined(__vita__)
+    /* PC_PORT call sites use host-backed work buffers. */
+#else
+    ReservePsxMemory(PSX_RAM_BASE, PSX_RAM_SIZE, "PSX RAM range");
+    ReservePsxMemory(PSX_SCRATCHPAD_BASE, PSX_SCRATCHPAD_SIZE, "PSX Scratchpad RAM");
+#endif
+    /* The KUSEG NULL-mirror (address 0) is deliberately NOT mapped. Native Linux i386 can diagnose
+     * and emulate the limited access forms handled by PC_SigCrash; other hosts depend on explicit
+     * PC_PORT guards and will report then terminate on an unknown low-address access. */
+}
+
+/* The running executable's absolute path, per-OS, so the default disc path is anchored to the
+ * binary rather than the caller's cwd. Returns 1 on success. The RETURNED path may use '\' on
+ * Windows, so the caller strips either separator; constructed paths use '/' (Win32 accepts it). */
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#ifdef __vita__
+/* Newlib's rename removes the destination before calling sceIoRename. Keep a
+ * sibling backup while replacing an existing file so a failed rename is recoverable. */
+static int VitaPreviousPath(const char *path, char *previous, size_t size) {
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    /* The memory-card directory scan ignores dot-prefixed files. */
+    int n = snprintf(previous, size, "%.*s.%s.previous", (int)(name - path), path, name);
+    return n >= 0 && (size_t)n < size;
+}
+
+void PC_VitaRecoverFile(const char *path) {
+    char previous[PATH_MAX + 32];
+    struct stat st;
+    if (stat(path, &st) < 0 && errno == ENOENT &&
+        VitaPreviousPath(path, previous, sizeof(previous)))
+        sceIoRename(previous, path);
+}
+
+int PC_VitaReplaceFile(const char *temporary, const char *path) {
+    char previous[PATH_MAX + 32];
+    struct stat st;
+    int result;
+    if (!VitaPreviousPath(path, previous, sizeof(previous))) return 0;
+    result = sceIoRename(temporary, path);
+    if (result < 0) {
+        if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) return 0;
+        sceIoRemove(previous);
+        if (sceIoRename(path, previous) < 0) return 0;
+        result = sceIoRename(temporary, path);
+        if (result < 0) {
+            sceIoRename(previous, path);
+            return 0;
+        }
+    }
+    sceIoRemove(previous);
+    return 1;
+}
+#endif
+
+#ifndef __vita__
+static int PC_GetExePath(char *out, size_t outSize) {
+#if defined(_WIN32)
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)outSize);
+    return (n > 0 && (size_t)n < outSize);
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)outSize;
+    return _NSGetExecutablePath(out, &sz) == 0;   /* fails (sz set to needed) if buffer too small */
+#else /* Linux + other /proc systems */
+    ssize_t len = readlink("/proc/self/exe", out, outSize - 1);
+    if (len <= 0) return 0;
+    out[len] = '\0';
+    return 1;
+#endif
+}
+
+/* The executable's own directory (dirname of PC_GetExePath), stripping either separator. Returns 1
+ * on success. Shared by the disc auto-detect and the .ini loader. */
+static int PC_GetExeDir(char *out, size_t outSize) {
+    char *sep, *bslash;
+    if (!PC_GetExePath(out, outSize)) return 0;
+    sep = strrchr(out, '/');
+    bslash = strrchr(out, '\\');                    /* Windows separator */
+    if (bslash && (!sep || bslash > sep)) sep = bslash;
+    if (!sep) return 0;
+    *sep = '\0';
+    return 1;
+}
+#endif
+
+/* Where the end user's files live (disc, vandalhearts.ini); returns 1 on success. VH_DEPLOY_DIR
+ * overrides (packages whose read-only executable lives apart from user data, e.g. a macOS .app);
+ * else dirname($APPIMAGE) under an AppImage (the squashfs mount is read-only); else the exe dir. */
+int PC_GetDeployDir(char *out, size_t outSize) {
+#ifdef __vita__
+    int n = snprintf(out, outSize, "%s", VITA_DATA_DIR);
+    return n >= 0 && (size_t)n < outSize;
+#else
+    const char *deploy = getenv("VH_DEPLOY_DIR");
+    const char *appimage = getenv("APPIMAGE");   /* set only when running as an AppImage */
+    if (deploy && *deploy) {
+        int n = snprintf(out, outSize, "%s", deploy);
+        return n >= 0 && (size_t)n < outSize;
+    }
+    if (appimage && *appimage) {
+        char *sep;
+        snprintf(out, outSize, "%s", appimage);
+        sep = strrchr(out, '/');
+        if (sep) { *sep = '\0'; return 1; }
+    }
+    return PC_GetExeDir(out, outSize);
+#endif
+}
+
+/* Portable "set env var" -- MinGW spells setenv() _putenv_s(). */
+#if defined(_WIN32)
+#define PC_Setenv(k, v) _putenv_s((k), (v))
+#else
+#define PC_Setenv(k, v) setenv((k), (v), 1)
+#endif
+
+#ifdef __vita__
+static void VitaLogExit(void) {
+    PC_VitaLogEndBatch();
+    PC_VitaLogStopAsync();
+    PC_LOG("[exit] normal process exit\n");
+}
+
+#endif
+
+/* Load <deploydir>/vandalhearts.ini: plain `KEY=VALUE` lines, [section] headers and ;/# comments
+ * ignored. Precedence is env var > ini > default (a key already in the environment is never
+ * overridden). Constructor priority 101: runs before anything reads VH_*. Absent file = defaults. */
+#ifndef VH_UNIFIED
+__attribute__((constructor(101)))
+#endif
+void PC_LoadIniConfig(void) {
+    char dir[PATH_MAX], iniPath[PATH_MAX + 32], line[512];
+    FILE *f;
+#ifdef __vita__
+    mkdir(VITA_DATA_DIR, 0755);
+    mkdir(VITA_DATA_DIR "/game", 0755);
+    PC_LOG("\n[boot] %s starting\n", VH_PACKAGE_NAME);
+    atexit(VitaLogExit);
+    if (chdir(VITA_DATA_DIR) != 0)
+        PC_LOG("PC_Bootstrap: could not open data directory: %s\n", strerror(errno));
+#endif
+    if (!PC_GetDeployDir(dir, sizeof(dir))) return;   /* AppImage: next to the .AppImage, not the mount */
+    snprintf(iniPath, sizeof(iniPath), "%s/vandalhearts.ini", dir);
+#ifdef __vita__
+    PC_VitaRecoverFile(iniPath);
+#endif
+    f = fopen(iniPath, "r");
+#ifdef __vita__
+    if (!f && errno == ENOENT) f = fopen("app0:/vandalhearts.ini", "r");
+#endif
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line, *eq, *key, *val, *end;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == ';' || *p == '#' || *p == '[' || *p == '\0' || *p == '\n' || *p == '\r') continue;
+        eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        key = p;
+        val = eq + 1;
+        end = key + strlen(key);                    /* trim trailing ws on key */
+        while (end > key && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+        while (*val == ' ' || *val == '\t') val++;   /* trim leading ws on value */
+        /* Strip an inline comment: the first ';' or '#' that is whitespace-preceded (or at the very
+         * start) begins a comment (`VH_X=1 ; note` -> "1"). Requiring leading whitespace keeps a ';'/'#'
+         * that is genuinely part of a value (e.g. a path) intact. */
+        { char *c;
+          for (c = val; *c; c++)
+              if ((*c == ';' || *c == '#') && (c == val || c[-1] == ' ' || c[-1] == '\t')) { *c = '\0'; break; } }
+        end = val + strlen(val);                     /* trim trailing ws/newline on value */
+        while (end > val && (end[-1]=='\n'||end[-1]=='\r'||end[-1]==' '||end[-1]=='\t')) *--end = '\0';
+        if (strncmp(key, "VH_", 3) != 0) continue;   /* only our own keys */
+        if (*val == '\0' || getenv(key) != NULL) continue;  /* env var wins; skip empty */
+        PC_Setenv(key, val);
+        fprintf(stderr, "PC_Config: %s=%s (from vandalhearts.ini)\n", key, val);
+    }
+    fclose(f);
+}
+
+/* Does `line` set (or comment out) `key`? Matches "KEY=", ";KEY=", "# KEY =": an optional leading
+ * comment marker, the key, optional ws, '='. On a match, *inlineCmt (if non-NULL) receives the
+ * ';'/'#' inline-comment tail past the '=' (or NULL) so a rewrite can preserve the note. */
+static int PC_IniLineIsKey(const char *line, const char *key, const char **inlineCmt) {
+    const char *p = line;
+    size_t klen = strlen(key);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == ';' || *p == '#') { p++; while (*p == ' ' || *p == '\t') p++; }
+    if (strncmp(p, key, klen) != 0) return 0;
+    p += klen;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '=') return 0;
+    if (inlineCmt) {
+        const char *c = p + 1, *cm = NULL;                 /* scan the value region for ';' or '#' */
+        for (; *c && *c != '\n' && *c != '\r'; c++)
+            if (*c == ';' || *c == '#') { cm = c; break; }
+        *inlineCmt = cm;
+    }
+    return 1;
+}
+
+/* If `line` is a "[name]" section header, copy `name` (trimmed) into nameOut and return 1, else 0. */
+static int PC_IniHeaderName(const char *line, char *nameOut, size_t cap) {
+    const char *p = line, *e;
+    size_t n;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '[') return 0;
+    p++;
+    e = p;
+    while (*e && *e != ']' && *e != '\n' && *e != '\r') e++;
+    if (*e != ']') return 0;
+    n = (size_t)(e - p);
+    if (n >= cap) n = cap - 1;
+    memcpy(nameOut, p, n);
+    nameOut[n] = '\0';
+    return 1;
+}
+
+/* Case-insensitive string equality (ASCII), for matching section names regardless of case. */
+static int PC_CiEq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++)
+        if ((*a | 0x20) != (*b | 0x20)) return 0;
+    return *a == *b;
+}
+
+/* Write "KEY=VALUE" to `out`, re-appending a trimmed inline comment if the original line had one. */
+static void PC_IniWriteKeyLine(FILE *out, const char *key, const char *value, const char *inlineCmt) {
+    fprintf(out, "%s=%s", key, value);
+    if (inlineCmt) {
+        char cbuf[256]; size_t i = 0;
+        while (inlineCmt[i] && inlineCmt[i] != '\n' && inlineCmt[i] != '\r' && i < sizeof(cbuf) - 1) {
+            cbuf[i] = inlineCmt[i]; i++;
+        }
+        while (i > 0 && (cbuf[i-1] == ' ' || cbuf[i-1] == '\t')) i--;   /* trim trailing ws */
+        cbuf[i] = '\0';
+        fprintf(out, "    %s", cbuf);
+    }
+    fputc('\n', out);
+}
+
+/* See pc_platform.h. Surgical single-key ini write keeping the file otherwise byte-for-byte: key
+ * present -> replace in place; only its [section] present -> insert at its end; neither -> append.
+ * See docs/pc-port/bootstrap.md, "Writing a setting back to `vandalhearts.ini`". */
+int PC_SaveIniConfig(const char *section, const char *key, const char *value) {
+    char dir[PATH_MAX], iniPath[PATH_MAX + 32], tmpPath[PATH_MAX + 40], line[512], hdr[128];
+    FILE *in, *out;
+    int keyExists = 0, sectionExists = 0, keyWritten = 0, inTarget = 0;
+    if (!section) section = "";
+    if (!key || !value) return 0;
+    if (!PC_GetDeployDir(dir, sizeof(dir))) return 0;
+    snprintf(iniPath, sizeof(iniPath), "%s/vandalhearts.ini", dir);
+    snprintf(tmpPath, sizeof(tmpPath), "%s/vandalhearts.ini.tmp", dir);
+
+    /* Pass 1: does the key exist anywhere, and does the target section exist? */
+    in = fopen(iniPath, "r");
+    if (in) {
+        while (fgets(line, sizeof(line), in)) {
+            if (PC_IniHeaderName(line, hdr, sizeof(hdr))) {
+                if (section[0] && PC_CiEq(hdr, section)) sectionExists = 1;
+            } else if (PC_IniLineIsKey(line, key, NULL)) {
+                keyExists = 1;
+            }
+        }
+        fclose(in);
+    }
+
+    /* Pass 2: rewrite. */
+    out = fopen(tmpPath, "w");
+    if (!out) return 0;
+    in = fopen(iniPath, "r");
+    if (in) {
+        while (fgets(line, sizeof(line), in)) {
+            const char *inlineCmt = NULL;
+            if (keyExists) {                                  /* case 1: replace in place */
+                if (!keyWritten && PC_IniLineIsKey(line, key, &inlineCmt)) {
+                    PC_IniWriteKeyLine(out, key, value, inlineCmt);
+                    keyWritten = 1;
+                    continue;
+                }
+            } else if (sectionExists && PC_IniHeaderName(line, hdr, sizeof(hdr))) {
+                /* case 2: leaving a section -- if it was the target and we haven't inserted, do it now */
+                if (inTarget && !keyWritten) { PC_IniWriteKeyLine(out, key, value, NULL); keyWritten = 1; }
+                inTarget = (section[0] && PC_CiEq(hdr, section));
+            }
+            fputs(line, out);
+        }
+        fclose(in);
+    }
+    if (!keyWritten && sectionExists && inTarget)             /* case 2: target was the last section */
+        { PC_IniWriteKeyLine(out, key, value, NULL); keyWritten = 1; }
+    if (!keyWritten) {                                        /* case 3: no key, no section (or no file) */
+        if (section[0]) fprintf(out, "\n[%s]\n", section);
+        PC_IniWriteKeyLine(out, key, value, NULL);
+    }
+#ifdef __vita__
+    {
+        int ready = !ferror(out) && fflush(out) == 0 && fsync(fileno(out)) == 0;
+        if (fclose(out) != 0) ready = 0;
+        if (!ready || !PC_VitaReplaceFile(tmpPath, iniPath)) {
+            fprintf(stderr, "PC_Config: could not write %s\n", iniPath);
+            remove(tmpPath);
+            return 0;
+        }
+    }
+#else
+    fclose(out);
+
+#if defined(_WIN32)
+    remove(iniPath);                 /* MinGW rename() won't clobber an existing target */
+#endif
+    if (rename(tmpPath, iniPath) != 0) { remove(tmpPath); return 0; }
+#endif
+    return 1;
+}
+
+#ifndef __vita__
+/* Case-insensitive ".bin" suffix test (no strcasecmp dependency -- MinGW spells it _stricmp). */
+static int HasBinExt(const char *name) {
+    size_t n = strlen(name);
+    const char *e;
+    if (n < 4) return 0;
+    e = name + n - 4;
+    return e[0] == '.' && (e[1]|0x20) == 'b' && (e[2]|0x20) == 'i' && (e[3]|0x20) == 'n';
+}
+
+/* Validate a discovery candidate: only the data track of a multi-track dump has the PS-X EXE header
+ * at THIS region's boot LBA (VH_REGION_BOOT_LBA: 23 US/Asia, 15200 JP; sector data at byte 24), so
+ * a folder holding both regions' dumps auto-picks this build's own disc. */
+static int HasVandalHeartsBoot(const char *path) {
+    enum { RAW_SECTOR_SIZE = 2352, DATA_OFFSET = 24 };
+    unsigned char magic[8];
+    FILE *f = fopen(path, "rb");
+    size_t n;
+    if (!f) return 0;
+    if (fseek(f, (long)VH_REGION_BOOT_LBA * RAW_SECTOR_SIZE + DATA_OFFSET, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    n = fread(magic, 1, sizeof(magic), f);
+    if (ferror(f)) { fclose(f); return 0; }
+    fclose(f);
+    return n == sizeof(magic) && memcmp(magic, "PS-X EXE", sizeof(magic)) == 0;
+}
+
+/* Return (into out) the first "*.bin" found directly inside `dir`, or 0 if none / dir unreadable.
+ * Forward slash in the joined path is fine on all three OSes (Win32 accepts '/'). */
+static int FirstBinInDir(const char *dir, char *out, size_t outSize) {
+    DIR *d = opendir(dir);
+    struct dirent *ent;
+    if (!d) return 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (HasBinExt(ent->d_name)) {
+            snprintf(out, outSize, "%s/%s", dir, ent->d_name);
+            if (HasVandalHeartsBoot(out)) {
+                closedir(d);
+                return 1;
+            }
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+/* Locate the disc image with no configuration for the common cases, anchored to the deploy dir
+ * (cwd-independent): 1. a `game/` folder there; 2. a *.bin directly there; 3. the dev repo layout.
+ * VH_DISC_IMAGE (checked by the caller) overrides; a failed mount prints the path tried. */
+static const char *DefaultDiscPath(void) {
+    static char path[PATH_MAX + 64];
+    char deployDir[PATH_MAX], exeDir[PATH_MAX], cand[PATH_MAX + 16];
+    /* Where the user keeps their disc: next to the .AppImage when packaged, else the exe dir. */
+    if (PC_GetDeployDir(deployDir, sizeof(deployDir))) {
+        /* 1. `game/` subfolder there */
+        snprintf(cand, sizeof(cand), "%s/game", deployDir);
+        if (FirstBinInDir(cand, path, sizeof(path))) return path;
+        /* 2. a .bin sitting directly there */
+        if (FirstBinInDir(deployDir, path, sizeof(path))) return path;
+    }
+    if (!PC_GetExeDir(exeDir, sizeof(exeDir)))
+        return "../external/game/Vandal Hearts (USA).bin"; /* exe path unavailable: cwd-relative fallback */
+    /* 3. dev build layout: the disc lives in vh/external/game (three levels up from
+     * platform/pc/build*, then external/game). VH_DISC_IMAGE overrides this. */
+    snprintf(path, sizeof(path), "%s/../../../external/game/Vandal Hearts (USA).bin", exeDir);
+    return path;
+}
+#else
+static const char *DefaultDiscPath(void) {
+    return VITA_DATA_DIR "/game/Vandal Hearts (USA).bin";
+}
+#endif
+
+/* Diagnostics (POSIX only; Windows relies on PC_PORT guards + a debugger): dump the call stack and
+ * game state to stderr. SIGUSR1 samples a running/frozen process without ptrace and continues;
+ * SIGSEGV/SIGBUS dumps before dying. Linked -rdynamic so backtrace() carries symbol names. */
+#if !defined(_WIN32) && !defined(__vita__)
+static void PC_DumpDiag(const char *tag) {
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    ssize_t w = write(2, tag, strlen(tag)); (void)w;
+    backtrace_symbols_fd(frames, n, 2);
+    { extern void PC_DumpGameState(int fd); PC_DumpGameState(2); }   /* which state/scene/map */
+}
+static void PC_SigUsr1(int sig) { (void)sig; PC_DumpDiag("\n*** SIGUSR1: call stack (frozen?) ***\n"); }
+#endif /* !_WIN32 */
+
+/* ---- NULL-read fixup: on PS1, address 0 is real RAM, so a transient dereference of a not-yet-
+ * assigned pointer reads garbage; on a host it faults. Native Linux i386 emulates the access, logs
+ * the site once, and resumes. See docs/pc-port/bootstrap.md, "Handler mechanics". */
+
+#if defined(__i386__) && !defined(_WIN32)
+/* Decode the faulting memory-access instruction at `ip`. Returns its length and, for a load, the
+ * destination greg + width to zero; for a store, isWrite=1. Returns 0 for unhandled forms (the caller
+ * then crashes with diagnostics). Covers gcc -O0's mov/movzx/movsx with 0x66 prefix + ModRM/SIB/disp. */
+static int VhDecodeMemAccess(const unsigned char *ip, int *outIsWrite, int *outGreg, int *outBytes, int *outHigh) {
+    int i = 0, opsize = 4, has0F = 0;
+    for (;;) {                                   /* prefixes */
+        unsigned char b = ip[i];
+        if (b == 0x66) { opsize = 2; i++; continue; }
+        if (b == 0x67) return 0;                 /* 16-bit addressing: bail (not emitted at -O0) */
+        if (b == 0xF0 || b == 0xF2 || b == 0xF3) { i++; continue; }
+        if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) { i++; continue; }
+        break;
+    }
+    unsigned char op = ip[i++], op2 = 0;
+    if (op == 0x0F) { has0F = 1; op2 = ip[i++]; }
+
+    int isWrite, bytes, immBytes = 0;
+    if (!has0F) {
+        switch (op) {
+            case 0x8B: isWrite = 0; bytes = opsize; break;                  /* mov r,   r/m   */
+            case 0x8A: isWrite = 0; bytes = 1;      break;                  /* mov r8,  r/m8  */
+            case 0x89: isWrite = 1; bytes = opsize; break;                  /* mov r/m, r     */
+            case 0x88: isWrite = 1; bytes = 1;      break;                  /* mov r/m8,r8    */
+            case 0xC7: isWrite = 1; bytes = opsize; immBytes = opsize; break;/* mov r/m, imm  */
+            case 0xC6: isWrite = 1; bytes = 1;      immBytes = 1;      break;/* mov r/m8,imm8 */
+            default: return 0;
+        }
+    } else {
+        switch (op2) {
+            case 0xB6: case 0xB7: case 0xBE: case 0xBF: isWrite = 0; bytes = 4; break; /* movzx/movsx r32 */
+            default: return 0;
+        }
+    }
+
+    unsigned char modrm = ip[i++];
+    int mod = modrm >> 6, reg = (modrm >> 3) & 7, rm = modrm & 7;
+    if (mod == 3) return 0;                        /* register operand -> not the faulting memory op */
+    int sibBase = -1;
+    if (rm == 4) { unsigned char sib = ip[i++]; sibBase = sib & 7; }     /* SIB */
+    if (mod == 1) i += 1;                          /* disp8  */
+    else if (mod == 2) i += 4;                     /* disp32 */
+    else if (rm == 5 && sibBase < 0) i += 4;       /* mod0, rm5    -> disp32 */
+    else if (sibBase == 5) i += 4;                 /* mod0, sib b5 -> disp32 */
+    i += immBytes;
+
+    *outIsWrite = isWrite;
+    if (!isWrite) {
+        if (bytes == 1) {                          /* 8-bit reg: 0-3 low byte, 4-7 high byte, of A/C/D/B */
+            if (reg < 4) { *outGreg = REG_EAX - reg;       *outHigh = 0; }
+            else         { *outGreg = REG_EAX - (reg - 4); *outHigh = 1; }
+            *outBytes = 1;
+        } else {
+            *outGreg = REG_EAX - reg;              /* modrm.reg 0..7 = EAX..EDI = greg REG_EAX-reg */
+            *outBytes = bytes;
+            *outHigh = 0;
+        }
+    }
+    return i;
+}
+#endif /* __i386__ && !_WIN32 */
+
+#if !defined(_WIN32) && !defined(__vita__)
+#if defined(__i386__)   /* only the i386 NULL-decode fixup below calls this */
+/* Log a fixed-up NULL-region access once per unique instruction pointer (async-signal-safe-ish:
+ * open/write/backtrace_symbols_fd, no malloc-heavy fprintf). */
+static void PC_LogNullRead(void *ip, uintptr_t fault, int isWrite) {
+    static void *seen[512];
+    static int seenCount = 0;
+    static int logFd = -2;
+    int k;
+    for (k = 0; k < seenCount; k++) if (seen[k] == ip) return;   /* already reported this site */
+    if (seenCount < 512) seen[seenCount++] = ip;
+    if (logFd == -2) logFd = open("vh_null_reads.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf),
+                     "\n--- NULL-region %s  fault=0x%08lx  eip=%p  (distinct site #%d) ---\n",
+                     isWrite ? "WRITE" : "read", (unsigned long)fault, ip, seenCount);
+    if (n > 0) {
+        if (logFd >= 0) { ssize_t w = write(logFd, buf, (size_t)n); (void)w; }
+        ssize_t w2 = write(2, buf, (size_t)n); (void)w2;
+        void *frames[24];
+        int fn = backtrace(frames, 24);
+        if (logFd >= 0) backtrace_symbols_fd(frames, fn, logFd);
+        backtrace_symbols_fd(frames, fn, 2);
+    }
+}
+#endif /* __i386__ -- PC_LogNullRead */
+
+/* REG_ERR and the page-fault error-code layout are identical on x86-32 and x86-64 (bit 1 = write).
+ * Deliberately NOT gated to __i386__ with the NULL decoder: the .rodata retry below depends on it
+ * under -m64 too (the game mutates string literals in place). Windows has no ucontext/mprotect path. */
+#if (defined(__i386__) || defined(__x86_64__)) && !defined(__APPLE__)
+#define PC_HAVE_WRITE_FAULT_INFO 1
+static int PC_IsWriteFault(void *ucv) {   /* x86 page-fault error code bit 1 == write */
+    return (((ucontext_t *)ucv)->uc_mcontext.gregs[REG_ERR] & 0x2) != 0;
+}
+
+/* The main executable's own [start,end) PT_LOAD ranges, recorded by the Linux walk below so the
+ * write-fault retry stays scoped to the main image instead of any mapped page. Left empty on a
+ * POSIX host without that walk -- see PC_AddrInMainImage. */
+#define PC_MAX_MAIN_IMAGE_RANGES 16
+static struct { uintptr_t start, end; } s_mainImageRanges[PC_MAX_MAIN_IMAGE_RANGES];
+static int s_mainImageRangeCount = 0;
+
+/* Is `addr` inside a recorded main-image range? An empty table means no walk ever ran, so nothing is
+ * known to exclude -- permit unconditionally, matching this function's pre-existing behavior. */
+static int PC_AddrInMainImage(uintptr_t addr) {
+    int i;
+    if (s_mainImageRangeCount == 0) return 1;
+    for (i = 0; i < s_mainImageRangeCount; i++)
+        if (addr >= s_mainImageRanges[i].start && addr < s_mainImageRanges[i].end) return 1;
+    return 0;
+}
+
+/* Lazily make the page containing `addr` writable: the game mutates string literals in place (e.g.
+ * ShowExpDialog writing EXP digits into "You got     "), a SIGSEGV on a host. On-demand safety net
+ * behind the startup remap; logs each site. Returns 1 to retry the store, 0 (dedup by page) to crash. */
+static int PC_MakePageWritable(uintptr_t addr) {
+    static uintptr_t seen[128];
+    static int seenCount = 0;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    uintptr_t page = addr & ~((uintptr_t)ps - 1);
+    int i;
+    if (!PC_AddrInMainImage(addr)) return 0;   /* outside the main image: a genuine wild write, not the
+                                                 * in-place string-literal case -- fall through to fatal */
+    for (i = 0; i < seenCount; i++)
+        if (seen[i] == page) return 0;         /* remapped once already yet still faulting -> give up */
+    if (mprotect((void *)page, (size_t)ps, PROT_READ | PROT_WRITE) != 0) return 0;  /* not our page */
+    if (seenCount < 128) seen[seenCount++] = page;
+    {   /* log the site once */
+        static int logFd = -2;
+        if (logFd == -2) logFd = open("vh_null_reads.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        char buf[160];
+        int n = snprintf(buf, sizeof(buf),
+                         "\n--- read-only-DATA write  fault=0x%08lx  (page 0x%08lx -> writable) ---\n",
+                         (unsigned long)addr, (unsigned long)page);
+        if (n > 0) {
+            if (logFd >= 0) { ssize_t w = write(logFd, buf, (size_t)n); (void)w; }
+            ssize_t w2 = write(2, buf, (size_t)n); (void)w2;
+            void *frames[24];
+            int fn = backtrace(frames, 24);
+            if (logFd >= 0) backtrace_symbols_fd(frames, fn, logFd);
+            backtrace_symbols_fd(frames, fn, 2);
+        }
+    }
+    return 1;
+}
+#endif /* __i386__ || __x86_64__ */
+
+static volatile sig_atomic_t s_crashHandlerActive;
+
+/* Async-signal-safe "label 0x<hex>\n" to stderr -- the crash path must not call printf. */
+static void PC_WriteHex(const char *label, uintptr_t v) {
+    char buf[2 + sizeof(uintptr_t) * 2]; int i;
+    ssize_t w = write(2, label, strlen(label)); (void)w;
+    buf[0] = '0'; buf[1] = 'x';
+    for (i = 0; i < (int)(sizeof(uintptr_t) * 2); i++)
+        buf[2 + i] = "0123456789abcdef"[(v >> ((sizeof(uintptr_t) * 2 - 1 - i) * 4)) & 0xf];
+    w = write(2, buf, sizeof(buf)); (void)w;
+    w = write(2, "\n", 1); (void)w;
+}
+
+static void PC_SigCrash(int sig, siginfo_t *si, void *ucv) {
+    uintptr_t fault = (uintptr_t)(si ? si->si_addr : 0);
+    if (s_crashHandlerActive) {
+        /* A fault INSIDE the handler (e.g. backtrace() walking a corrupted stack): leave a
+         * breadcrumb, then _exit -- otherwise a trashed-stack crash dies with no output and no
+         * core. */
+        static const char msg[] = "\n*** CRASH: handler re-fault (stack likely corrupt) -- dying "
+                                  "without a core; run under gdb for the first-chance trace ***\n";
+        ssize_t w = write(2, msg, sizeof(msg) - 1); (void)w;
+        _exit(128 + sig);
+    }
+    s_crashHandlerActive = 1;
+    /* FIRST thing, before anything that can itself fault: say we crashed and where. */
+    { static const char msg[] = "\n*** CRASH: fatal signal ***\n";
+      ssize_t w = write(2, msg, sizeof(msg) - 1); (void)w; }
+    PC_WriteHex("  signal   ", (uintptr_t)sig);
+    PC_WriteHex("  si_addr  ", fault);
+#if defined(__APPLE__)
+    (void)fault;
+#endif
+#if defined(__i386__)
+    /* PSX NULL-region (< 2MB main-RAM size) access: emulate reading 0 / discarding the store and
+     * carry on, instead of dying. */
+    if (ucv && fault < PSX_NULL_MIRROR_SIZE) {
+        ucontext_t *uc = (ucontext_t *)ucv;
+        greg_t *g = uc->uc_mcontext.gregs;
+        unsigned char *ip = (unsigned char *)(uintptr_t)g[REG_EIP];
+        int isWrite = 0, greg = 0, bytes = 0, high = 0;
+        int len = VhDecodeMemAccess(ip, &isWrite, &greg, &bytes, &high);
+        if (len > 0) {
+            if (!isWrite) {
+                if (bytes == 1)      { if (high) g[greg] &= ~0xff00L; else g[greg] &= ~0xffL; }
+                else if (bytes == 2) g[greg] &= ~0xffffL;
+                else                 g[greg] = 0;
+            }
+            g[REG_EIP] = (greg_t)((uintptr_t)ip + len);
+            PC_LogNullRead(ip, fault, isWrite);
+            s_crashHandlerActive = 0;
+            return;                                /* resume the game */
+        }
+        PC_DumpDiag("\n*** NULL-region fault but UNDECODABLE instruction -- extend VhDecodeMemAccess ***\n");
+    }
+#endif /* __i386__ -- NULL instruction-decode fixup ends here */
+
+    /* Write to the executable's read-only .rodata (in-place string-literal mutation): make the page
+     * writable and retry the store. Outside the __i386__ gate on purpose -- the -m64 build needs
+     * this too, and nothing here is 32-bit-specific (si_addr + the x86 write bit + mprotect). */
+#if defined(PC_HAVE_WRITE_FAULT_INFO)
+    if (ucv && fault >= PSX_NULL_MIRROR_SIZE && PC_IsWriteFault(ucv) && PC_MakePageWritable(fault)) {
+        s_crashHandlerActive = 0;
+        return;                                    /* page now writable -> retry the faulting store */
+    }
+#endif
+    PC_DumpDiag("\n*** CRASH: fatal signal, call stack ***\n");
+    signal(sig, SIG_DFL); raise(sig);   /* restore default + re-raise so it dies for real (core, etc.) */
+}
+#endif /* !_WIN32 -- POSIX diagnostics + NULL/rodata on-fault handlers */
+
+/* ---- startup .rodata RW remap: the game mutates string literals in place (harmless on PSX), so
+ * each OS makes the executable's read-only DATA segments writable up front (no signals, no /proc).
+ * See docs/pc-port/bootstrap.md, "Making read-only data writable". */
+#if defined(__linux__)
+#include <link.h>   /* dl_iterate_phdr, ElfW, PT_LOAD, PF_* */
+static int PC_RodataPhdrCb(struct dl_phdr_info *info, size_t size, void *unused) {
+    (void)size; (void)unused;
+    /* Main program only (listed first); shared-lib rodata needn't be touched. */
+    static int done = 0;
+    if (done) return 1;
+    done = 1;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        if (p->p_type != PT_LOAD) continue;
+        uintptr_t start = (uintptr_t)info->dlpi_addr + p->p_vaddr;
+        uintptr_t end   = start + p->p_memsz;
+#if defined(PC_HAVE_WRITE_FAULT_INFO)
+        /* Record every PT_LOAD of the main image (not just the RO-data ones remapped below) so the
+         * write-fault retry in PC_MakePageWritable can be scoped to the whole main executable. */
+        if (s_mainImageRangeCount < PC_MAX_MAIN_IMAGE_RANGES) {
+            s_mainImageRanges[s_mainImageRangeCount].start = start;
+            s_mainImageRanges[s_mainImageRangeCount].end = end;
+            s_mainImageRangeCount++;
+        }
+#endif
+        if (p->p_flags & (PF_W | PF_X)) continue;   /* already writable, or code (leave RX) */
+        uintptr_t pstart = start & ~((uintptr_t)ps - 1);
+        uintptr_t pend   = (end + (uintptr_t)ps - 1) & ~((uintptr_t)ps - 1);
+        mprotect((void *)pstart, (size_t)(pend - pstart), PROT_READ | PROT_WRITE);
+    }
+    return 1;
+}
+static void PC_MakeRodataWritable(void) { dl_iterate_phdr(PC_RodataPhdrCb, NULL); }
+#elif defined(_WIN32)
+/* Windows (MinGW): walk the main module's PE section table and make every read-only,
+ * non-executable initialized-data section (.rdata, where string literals live) writable. This is
+ * the whole .rodata-write story on Windows -- there is no on-fault fallback here. */
+static void PC_MakeRodataWritable(void) {
+    HMODULE mod = GetModuleHandleA(NULL);
+    if (!mod) return;
+    BYTE *base = (BYTE *)mod;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    unsigned i;
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        DWORD ch = sec[i].Characteristics;
+        if ((ch & IMAGE_SCN_MEM_READ) && !(ch & IMAGE_SCN_MEM_WRITE) && !(ch & IMAGE_SCN_MEM_EXECUTE)) {
+            void *addr = base + sec[i].VirtualAddress;
+            SIZE_T sz = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+            DWORD old;
+            VirtualProtect(addr, sz, PAGE_READWRITE, &old);
+        }
+    }
+}
+#elif defined(__APPLE__)
+static int PC_MachSectionNeedsWrite(const struct section_64 *sec) {
+    unsigned type = sec->flags & SECTION_TYPE;
+    return type == S_CSTRING_LITERALS || type == S_4BYTE_LITERALS ||
+           type == S_8BYTE_LITERALS || type == S_16BYTE_LITERALS ||
+           strncmp(sec->sectname, "__const", sizeof(sec->sectname)) == 0;
+}
+
+static int PC_MachProt(vm_prot_t prot) {
+    int out = 0;
+    if (prot & VM_PROT_READ) out |= PROT_READ;
+    if (prot & VM_PROT_WRITE) out |= PROT_WRITE;
+    if (prot & VM_PROT_EXECUTE) out |= PROT_EXEC;
+    return out;
+}
+
+static void PC_MakeRodataWritable(void) {
+    const struct mach_header *mh = _dyld_get_image_header(0);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    const struct mach_header_64 *mh64;
+    const struct load_command *cmd;
+    long ps = sysconf(_SC_PAGESIZE);
+    uint32_t i;
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    if (ps <= 0) ps = 4096;
+    mh64 = (const struct mach_header_64 *)mh;
+    cmd = (const struct load_command *)((const char *)mh64 + sizeof(*mh64));
+    for (i = 0; i < mh64->ncmds; i++) {
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+            const struct section_64 *sec = (const struct section_64 *)(seg + 1);
+            uint32_t j;
+            if (!(seg->initprot & (VM_PROT_WRITE | VM_PROT_EXECUTE))) {
+                for (j = 0; j < seg->nsects; j++) {
+                    uintptr_t start, end, pstart, pend;
+                    if (!sec[j].size || !PC_MachSectionNeedsWrite(&sec[j])) continue;
+                    start = (uintptr_t)(slide + (intptr_t)sec[j].addr);
+                    end = start + (uintptr_t)sec[j].size;
+                    pstart = start & ~((uintptr_t)ps - 1);
+                    pend = (end + (uintptr_t)ps - 1) & ~((uintptr_t)ps - 1);
+                    if (mprotect((void *)pstart, (size_t)(pend - pstart),
+                                 PC_MachProt(seg->initprot) | PROT_WRITE) != 0) {
+                        fprintf(stderr, "PC_Bootstrap: could not make Mach-O %.16s writable\n",
+                                sec[j].sectname);
+                    }
+                }
+            }
+        }
+        if (cmd->cmdsize < sizeof(*cmd)) break;
+        cmd = (const struct load_command *)((const char *)cmd + cmd->cmdsize);
+    }
+}
+#elif !defined(__vita__)
+static void PC_MakeRodataWritable(void) {
+    /* Unsupported POSIX/Mach-O variant: no startup remap is available. */
+}
+#endif
+
+/* Fatal startup error the user can act on (wrong/missing disc): stderr plus a message box for
+ * double-click users with no console, then exit -- booting into a blank window would only confuse.
+ * `path` is the disc path tried. */
+void PC_FatalDiscError(const char *title, const char *body, const char *path) {   /* non-static: libcd.c's corruption guards use it (pc_platform.h) */
+#ifdef __vita__
+    /* This is a controlled main-thread fatal path, not a signal handler. */
+    PC_VitaLogEndBatch();
+    PC_VitaLogStopAsync();
+#endif
+    PC_LOG("\n*** %s ***\n%s\nDisc path tried: %s\n", title, body, path);
+#if defined(_WIN32)
+    {
+        char full[PATH_MAX + 512];
+        snprintf(full, sizeof(full), "%s\n\nDisc path tried:\n%s", body, path);
+        MessageBoxA(NULL, full, title, MB_OK | MB_ICONERROR);
+    }
+#else
+    {   /* Linux: a desktop (double-click) AppImage launch has no terminal, so without a dialog the
+         * app just opens and closes. SDL's message box works before SDL_Init and no-ops under the
+         * headless dummy driver (the regress harness), where stderr above is the channel anyway. */
+        char full[4096];
+        snprintf(full, sizeof(full), "%s\n\nDisc path tried:\n%s", body, path);
+        PC_ShowErrorBox(title, full);
+    }
+#endif
+    exit(1);
+}
+
+/* The per-region bootstrap tail: everything after config/arena -- replay hook, rodata remap, signal
+ * handlers, disc mount + guards, window init. Single-region builds run it from the constructor
+ * below with path discovery; the unified pc_region_main.c passes an already-classified path. */
+void PC_BootstrapRegion(const char *discPathArg) {
+    PC_ProfileInit();
+#if defined(__vita__) && defined(VH_VITA_DIAGNOSTICS) && !defined(VH_VITA_PLAYABLE_UV)
+    const char *bench = getenv("VH_GPU_BENCHMARK");
+    if (bench && *bench) {
+        const char *trace = getenv("VH_GPU_REPLAY");
+        if (!PC_GpuInit(SCREEN_WIDTH, SCREEN_HEIGHT, "Vandal Hearts Benchmark")) {
+            PC_LOG("[bench] graphics initialization failed\n");
+            exit(2);
+        }
+        exit(PC_GpuBenchmark(bench, trace ? trace : VITA_DATA_DIR "/transformation-complete.vht"));
+    }
+#endif
+    /* GPU-trace replay mode (regression harness): feed a recorded trace straight through the
+     * rasterizer and print the deterministic VRAM signature -- no game, no disc, no window.
+     * See tools/regress/raster_check.sh. Must run before any other bootstrap work. */
+#ifndef VH_VITA_PLAYABLE_UV
+    { const char *rp = getenv("VH_GPU_REPLAY");
+      if (rp && *rp) { extern int PC_GpuReplayTrace(const char *path); exit(PC_GpuReplayTrace(rp)); } }
+#endif
+
+#ifndef __vita__
+    PC_MakeRodataWritable();
+#endif
+#if !defined(_WIN32) && !defined(__vita__)
+    signal(SIGUSR1, PC_SigUsr1);        /* kill -USR1 <pid> -> stack dump (freeze diagnosis) */
+    /* SIGSEGV/SIGBUS via sigaction+SA_SIGINFO so the handler gets the faulting address (si_addr) and
+     * CPU context (for the NULL-read fixup). SA_NODEFER plus s_crashHandlerActive makes a handler
+     * re-fault terminate immediately through async-safe _exit instead of recursively diagnosing. */
+    {
+        struct sigaction sa;
+        /* Dedicated signal stack: without it a stack-overflow (or garbage-RSP wild jump) can't
+         * even ENTER the handler -- the kernel can't push the signal frame -- and the process
+         * dies with no dump and no core. 64KB static, installed once. */
+        static char s_sigStack[64 * 1024];
+        stack_t st;
+        memset(&st, 0, sizeof(st));
+        st.ss_sp = s_sigStack;
+        st.ss_size = sizeof(s_sigStack);
+        sigaltstack(&st, NULL);
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = PC_SigCrash;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, NULL);
+        sigaction(SIGBUS,  &sa, NULL);
+    }
+#endif /* !_WIN32 -- no POSIX signal handlers on Windows (see notes above) */
+    const char *discPath = discPathArg;
+    if (!discPath) discPath = getenv("VH_DISC_IMAGE");
+    if (!discPath) discPath = DefaultDiscPath();
+
+    if (!PC_CdMount(discPath)) {
+#ifdef __vita__
+        PC_FatalDiscError("Vandal Hearts - disc image not found",
+            "Copy your raw USA BIN file to " VITA_DATA_DIR "/game/.", discPath);
+#else
+        PC_FatalDiscError("Vandal Hearts - disc image not found",
+            "Could not open a game disc image.\n\n"
+            "Put your Vandal Hearts " VH_REGION_NAME " .bin file in a \"game\" folder next "
+            "to the executable (or right beside it), or set the disc path via VH_DISC_IMAGE "
+            "in vandalhearts.ini (or the environment).", discPath);
+#endif
+    }
+    /* Corruption guard: a raw .bin is a whole number of 2352-byte sectors, and an interrupted
+     * copy/download almost never is. Catching it here turns a silent boot hang (the loader retrying
+     * garbage forever) into an error the user can act on. */
+    {
+        long long sz = PC_CdImageBytes();
+        if (sz > 0 && (sz % 2352) != 0) {
+            PC_FatalDiscError("Vandal Hearts - disc image is incomplete",
+                "This disc image looks TRUNCATED: its size is not a whole number of raw CD "
+                "sectors (2352 bytes), which usually means the file was only partially "
+                "copied or downloaded.\n\n"
+                "Re-copy or re-dump your Vandal Hearts disc and try again.", discPath);
+        }
+    }
+#ifdef __vita__
+    if (PC_CdDiscRelease() != VH_DISC_USA)
+        PC_FatalDiscError("Vandal Hearts - wrong disc image",
+            "Use a raw USA (SLUS-00447) disc image.", discPath);
+#endif
+    if (!PC_CdDiscSignatureOk()) {
+        /* No boot exe at THIS region's LBA. Most likely a valid Vandal Hearts disc of the OTHER
+         * region: classify (the classifier probes both layouts) so the message names what was
+         * actually supplied. */
+        PC_DiscRelease rel = PC_CdDiscRelease();
+        if (rel == VH_DISC_JAPAN) {
+            PC_FatalDiscError("Vandal Hearts - wrong region disc",
+                "This is the JAPANESE Vandal Hearts disc (SLPM-86007), but this build runs the "
+                "USA/Asia game.\n\n"
+                "Supply a Vandal Hearts USA (SLUS-00447) or Asia (SCPS-45183) .bin, or use the "
+                "Japanese-region build with this disc.", discPath);
+        } else if (rel == VH_DISC_USA || rel == VH_DISC_ASIA) {
+            PC_FatalDiscError("Vandal Hearts - wrong region disc",
+                "This is the USA/Asia Vandal Hearts disc, but this build runs the JAPANESE "
+                "(SLPM-86007) game.\n\n"
+                "Supply a Vandal Hearts Japan (SLPM-86007) .bin, or use the USA/Asia build "
+                "with this disc.", discPath);
+        }
+        PC_FatalDiscError("Vandal Hearts - wrong disc image",
+            "This does not look like a Vandal Hearts disc image: the boot executable signature "
+            "is missing.\n\n"
+            "Use a raw .bin dump of Vandal Hearts " VH_REGION_NAME " -- not a different game "
+            "or a .cue/.iso file.", discPath);
+    }
+    {
+        /* Name the mounted release. USA/Asia share one master (both run on the US build); Japan is
+         * its own build (the jp/ tree). An unrecognized PS-X EXE disc that still carries this
+         * region's boot signature boots (the signature above is the hard gate) but is flagged. */
+        PC_DiscRelease rel = PC_CdDiscRelease();
+        const char *relName = rel == VH_DISC_USA   ? "USA (SLUS-00447)"
+                            : rel == VH_DISC_ASIA  ? "Asia (SCPS-45183)"
+                            : rel == VH_DISC_JAPAN ? "Japan (SLPM-86007)"
+                            : "unrecognized";
+        PC_LOG("PC_Bootstrap: mounted disc image '%s' [%s]\n", discPath, relName);
+        if (rel == VH_DISC_UNKNOWN) {
+            fprintf(stderr, "PC_Bootstrap: WARNING: this disc boots like Vandal Hearts "
+                            VH_REGION_NAME " but is not a recognized release -- expect "
+                            "incorrect behavior.\n");
+        }
+    }
+
+    if (!PC_GpuInit(SCREEN_WIDTH, SCREEN_HEIGHT, "Vandal Hearts")) {
+#ifdef __vita__
+        PC_FatalDiscError("Vandal Hearts - display initialization failed",
+            "See " PC_VITA_LOG_PATH " for the SDL error.", discPath);
+#else
+        fprintf(stderr, "PC_Bootstrap: no window -- running headless (reason on the PC_Gpu "
+                        "line above); the game will run normally but present nothing\n");
+#endif
+    } else {
+        int ww = SCREEN_WIDTH, wh = SCREEN_HEIGHT, sc = 1;
+        int isc = g_vhInternalScale > 0 ? g_vhInternalScale : 1;
+        PC_GpuGetWindowSize(&ww, &wh, &sc);
+        /* Report all three distinct resolutions: the fullscreen/windowed presentation, the native
+         * (logical) framebuffer, and -- when supersampling is on -- the internal render size. */
+        if (g_vhFullscreen)
+            fprintf(stderr, "PC_Bootstrap: opened a fullscreen window (native %dx%d",
+                    SCREEN_WIDTH, SCREEN_HEIGHT);
+        else
+            fprintf(stderr, "PC_Bootstrap: opened a %dx%d window (VH_SCALE=%d, native %dx%d",
+                    ww, wh, sc, SCREEN_WIDTH, SCREEN_HEIGHT);
+        if (isc > 1)
+            fprintf(stderr, ", internal render %dx%d [VH_INTERNAL_SCALE=%d]",
+                    SCREEN_WIDTH * isc, SCREEN_HEIGHT * isc, isc);
+        fprintf(stderr, ")\n");
+    }
+#ifdef __vita__
+    PC_VitaLogStartAsync();
+#endif
+}
+
+#ifndef VH_UNIFIED
+__attribute__((constructor))
+static void PC_Bootstrap(void) { PC_BootstrapRegion(NULL); }
+#endif
+
+/* ---- UI-visibility probe (PC_DEBUG_UI_LOG): windows never call AddPrim themselves -- they compose
+ * into VRAM and spawn child sprite objects that AddObjPrim2 draws -- so this logs both ends to tell
+ * "window object never runs" from "child sprites hidden/off-screen/bad OT index". VH_UI_LOG=1. */
+void PC_DebugUiLog(const char *tag, int a, int b, int c, int d, int e, int f, int g, int h) {
+    static FILE *fp = NULL;
+    static int enabled = -1, lines = 0;
+    if (enabled < 0) { const char *e2 = getenv("VH_UI_LOG"); enabled = (e2 && e2[0] == '1'); }
+    if (!enabled || lines > 4000) return;
+    if (!fp) { fp = fopen("vh_ui_log.txt", "w");
+               if (!fp) { enabled = 0; return; }
+               fprintf(fp, "tag,a,b,c,d,e,f,g,h\n"); }
+    fprintf(fp, "%s,%d,%d,%d,%d,%d,%d,%d,%d\n", tag, a, b, c, d, e, f, g, h);
+    if ((++lines % 64) == 0) fflush(fp);
+}
+
+/* See pc_platform.h: quiet console by default, VH_VERBOSE=1 turns the per-event chatter back on. */
+int PC_Verbose(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("VH_VERBOSE"); v = (e && atoi(e) != 0) ? 1 : 0; }
+    return v;
+}
