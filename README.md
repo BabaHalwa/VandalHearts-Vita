@@ -19,7 +19,7 @@ Use Linux or WSL with Git, Python 3, CMake, Ninja, a host C compiler and
 [VitaSDK](https://vitasdk.org/) with SDL2 (Vita GXM) and OpenAL. Supply:
 
 - A local copy you are entitled to use of the
-  [PC-port source tree](https://github.com/HalmyLyseas/VandalHearts-PcPort)
+  [PC-port source tree](https://github.com/HalmyLyseas/VandalHearts-PcPort/commit/14552fffa0e0b47e02b57592e274fc6e7a649923)
   at commit `14552fffa0e0b47e02b57592e274fc6e7a649923`. The helper reads the
   required files at that revision and applies the Vita-specific edits. It
   does not fetch a repository or copy its history.
@@ -54,15 +54,20 @@ Start skips a movie. Select+Start opens the options overlay. **GXM SCHEDULE**
 switches between A and C and saves the choice. Diagnostic logs and settings
 live under `ux0:data/vandalhearts/`. See [optional H.264 movies](docs/vita-h264.md).
 
-## Hardware status
+## Validation and hardware status
 
-Ordinary gameplay has run near 30 FPS on a stock-clock Vita 1000. Dense
-transformation and spell effects may be slower. A 360-draw hardware replay
-of the opening transformation measured 81.624 ms median in Mode A and
-46.864 ms in Mode C, a 42.6% reduction in renderer time for that workload.
-The two schedules agreed on every hardware verification draw. They differed
-from the exact software reference on 66 draws. Broader compatibility and
-pixel accuracy remain under investigation.
+The **original GXM Fast build** was tested on a physical Vita 1000. Ordinary
+gameplay has run near 30 FPS at stock clocks, with slowdowns during dense
+transformation and spell effects. A separate 360-draw hardware replay of the
+opening transformation measured 81.624 ms median in Mode A and 46.864 ms in
+Mode C, a 42.6% reduction in renderer time for that workload. Both schedules
+agreed on every hardware verification draw and differed from the exact
+software reference on 66 draws.
+
+The **reconstructed source-kit build** passed VitaSDK cross-compilation,
+VPK integrity checks, and desktop tests for GPU ordering, transparency, audio,
+and software replay. It has yet to be tested on physical Vita hardware.
+Broader compatibility and pixel accuracy remain under investigation.
 
 See [credits](CREDITS), the [upstream notice](NOTICE), and the [GPL-2.0 text](LICENSE).
 The kit contains no original game files, BIOS, converted movies, private captures,

@@ -27,12 +27,13 @@ The upstream notice describes the scope of its broader PC repository. The
 table above describes this checkout. Vandal Hearts is Konami's work. Sony's
 BIOS and PsyQ material remain subject to their own rights.
 
-## v0.1.0-vita-alpha source release draft
+## v0.1.0-vita-alpha source release
 
 The GXM Fast source kit preserves native 320×240 rendering, Mode C scheduling,
 SPU optimizations, asynchronous diagnostics and optional Vita H.264 playback.
 Mode A remains available for comparison. See the README for the measured
-hardware replay results and the local build steps.
+hardware replay results and the local build steps. See the
+[release notes](releases/v0.1.0-vita-alpha.md) for validation status.
 
 The VPK currently links generated static data and glyphs into its executable.
 Moving those assets to runtime files would require replacing relocations and
