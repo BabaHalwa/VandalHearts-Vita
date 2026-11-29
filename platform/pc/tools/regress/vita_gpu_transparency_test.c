@@ -201,6 +201,64 @@ static void CheckAffineInterpolation(void) {
     }
 }
 
+static void CheckDialoguePortrait(void) {
+    /* Captured US opening dialogue FT4s: speaking phases 638 and 640,
+     * blink layer 1571, and mirrored speaking phase 2361. Keep original
+     * XY/UV and remap the pages to a palette with distinct adjacent texels. */
+    static const RVert layers[][4] = {
+        {{42,57,192,0}, {57,57,207,0}, {42,73,192,16}, {57,73,207,16}},
+        {{42,57,208,0}, {57,57,223,0}, {42,73,208,16}, {57,73,223,16}},
+        {{42,33,80,0}, {57,33,95,0}, {42,49,80,16}, {57,49,95,16}},
+        {{269,194,144,0}, {254,194,159,0}, {269,210,144,16}, {254,210,159,16}},
+    };
+    const RenderCtx ctx = {.clipW = 320, .clipH = 240, .scale = 1};
+    for (int y = 0; y < 16; y++)
+        for (int u = 0; u < 64; u++) s_vram[y][512 + u] = 0x3210;
+    s_vram[0][640] = 0;
+    s_vram[0][641] = 0x801f;
+    s_vram[0][642] = 0x03e0;
+    s_vram[0][643] = 0x7c00;
+    TextureSampler sampler = PrepareSampler(&ctx, 8, 40);
+    for (unsigned layer = 0; layer < sizeof(layers) / sizeof(*layers); layer++) {
+        const RVert *v = layers[layer];
+        int mirrored = v[0].x > v[1].x;
+        int left = v[mirrored].x, right = v[!mirrored].x;
+        for (int y = v[0].y; y < v[3].y; y++)
+            for (int x = left; x < right; x++)
+                s_vram[y][x] = 0x1234;
+        FillQuad(&ctx, v[0], v[1], v[2], v[3], 128, 128, 128, 1, 8, 40, 0, 0);
+        unsigned legacyUvChanges = 0;
+        for (int y = v[0].y; y < v[3].y; y++)
+            for (int x = left; x < right; x++) {
+                BoundarySample sample = {.x = x, .y = y};
+                PC_RasterTriangleSpans(&ctx, v[0], v[1], v[2], GetBoundarySample, &sample);
+                PC_RasterTriangleSpans(&ctx, v[1], v[2], v[3], GetBoundarySample, &sample);
+                assert(sample.hits == 1);
+                int u = v[0].u + (mirrored ? v[0].x - x : x - v[0].x);
+                assert(sample.u == (unsigned)u);
+                assert(sample.v == (unsigned)(y - v[0].y));
+                unsigned texel = SampleTexture(&sampler, sample.u, sample.v);
+                assert(s_vram[y][x] == (texel ? texel & 0x7fff : 0x1234));
+                /* Direct and mirrored affine paths both put the native
+                 * texel center at x+0.5 before doubling the target. */
+                legacyUvChanges += (unsigned)(u + (mirrored ? 0.75 : 0.25)) != sample.u;
+            }
+        /* These packets have unit UV slopes. Coverage still moves one
+         * HD sample right/down compared with the native cell boundaries. */
+        assert(!legacyUvChanges);
+        unsigned coverageChanges = 0;
+        for (int y = 2 * v[0].y; y <= 2 * v[3].y; y++)
+            for (int x = 2 * left; x <= 2 * right; x++) {
+                double sx = (x + 0.5) / 2, sy = (y + 0.5) / 2;
+                int native = sx < right && sy < v[3].y;
+                int legacy = sx >= left + 0.5 && sy >= v[0].y + 0.5 &&
+                             sx < right + 0.5 && sy < v[3].y + 0.5;
+                coverageChanges += native != legacy;
+            }
+        assert(coverageChanges == 122);
+    }
+}
+
 int main(void) {
     RenderCtx ctx = {.clipW = 320, .clipH = 240, .scale = 1};
     const RVert a = {0, 0, 0, 0}, b = {4, 0, 4, 0}, c = {0, 1, 0, 0}, d = {4, 1, 4, 0};
@@ -233,6 +291,7 @@ int main(void) {
     CheckTexturedCoverage();
     CheckOpaqueTexelBoundary();
     CheckAffineInterpolation();
+    CheckDialoguePortrait();
     puts("Vita transparency, exact spans and fixed-point affine UV regression: PASS");
     return 0;
 }

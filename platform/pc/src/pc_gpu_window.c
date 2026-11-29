@@ -3,6 +3,9 @@
  * SDL presents the finished RGB frame through Metal on macOS and OpenGL on the other desktops. */
 #include "pc_vita_log.h"
 #include <SDL2/SDL.h>
+#if defined(__vita__) && defined(VH_VITA_PUBLIC_BETA)
+#include <psp2/ctrl.h>
+#endif
 #ifdef VH_VITAGL
 #include "pc_vitagl.h"
 #endif
@@ -10,8 +13,13 @@
 #include <arm_neon.h>
 #endif
 #include "pc_profile.h"
+#include "pc_spu_async.h"
 #ifdef VH_VITA_GPU
 #include "pc_vita_gpu.h"
+#endif
+#ifdef VH_VITA_WIDESCREEN
+#include "pc_vita_wide.h"
+#include <ctype.h>
 #endif
 #if !defined(__APPLE__) && !defined(__vita__)
 #include <SDL2/SDL_opengl.h>
@@ -21,7 +29,13 @@
 
 #include "pc_platform.h"
 #include "pc_overlay.h"
+#ifdef VH_VITA_RELEASE
+#include "pc_release_settings.h"
+#endif
 #include "pc_movie_subs.h"
+#ifdef VH_VITA_H264
+#include "pc_vita_video.h"
+#endif
 #include "pc_lang.h"       /* PC_LangSubtitleGlyph / PC_LangUtf8Decode (movie subtitle renderer) */
 
 static SDL_Window *s_window;
@@ -71,7 +85,7 @@ static const unsigned char FONT_DIGIT[10][7] = {
     {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
     {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
 };
-static void glyphRows(char c, unsigned char out[7]) {
+static int glyphRows(char c, unsigned char out[7]) {
     /* Full uppercase A-Z + digits (above) + the punctuation the debug OSD and the options overlay
      * need. bit4 = leftmost of 5 columns. Shared by osdDrawText (debug) and PC_GpuDrawOverlay. */
     static const struct { char c; unsigned char r[7]; } LETTERS[] = {
@@ -113,17 +127,44 @@ static void glyphRows(char c, unsigned char out[7]) {
         {'X', {0x11, 0x0A, 0x04, 0x04, 0x04, 0x0A, 0x11}},
         {'Y', {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}},
         {'Z', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}},
+#ifdef VH_VITA_RELEASE
+        /* Original five-column bitmaps for the remaining printable ASCII. */
+        {'a', {0,0,14,1,15,17,15}},  {'b', {16,16,30,17,17,17,30}},
+        {'c', {0,0,14,16,16,17,14}}, {'d', {1,1,15,17,17,17,15}},
+        {'e', {0,0,14,17,31,16,14}}, {'f', {6,9,8,28,8,8,8}},
+        {'g', {0,0,15,17,15,1,14}},  {'h', {16,16,30,17,17,17,17}},
+        {'i', {4,0,12,4,4,4,14}},   {'j', {2,0,6,2,2,18,12}},
+        {'k', {16,16,18,20,24,20,18}}, {'l', {12,4,4,4,4,4,14}},
+        {'m', {0,0,26,21,21,21,21}}, {'n', {0,0,30,17,17,17,17}},
+        {'o', {0,0,14,17,17,17,14}}, {'p', {0,0,30,17,30,16,16}},
+        {'q', {0,0,15,17,15,1,1}},   {'r', {0,0,22,25,16,16,16}},
+        {'s', {0,0,15,16,14,1,30}},  {'t', {8,8,30,8,8,9,6}},
+        {'u', {0,0,17,17,17,19,13}}, {'v', {0,0,17,17,17,10,4}},
+        {'w', {0,0,17,17,21,21,10}}, {'x', {0,0,17,10,4,10,17}},
+        {'y', {0,0,17,17,15,1,14}},  {'z', {0,0,31,2,4,8,31}},
+        {'!', {4,4,4,4,4,0,4}},     {'"', {10,10,10,0,0,0,0}},
+        {'#', {10,10,31,10,31,10,10}}, {'%', {17,2,4,4,8,16,17}},
+        {'&', {12,18,20,8,21,18,13}}, {'\'', {4,4,8,0,0,0,0}},
+        {'+', {0,4,4,31,4,4,0}},    {';', {0,4,0,0,4,4,8}},
+        {'<', {1,2,4,8,4,2,1}},     {'=', {0,0,31,0,31,0,0}},
+        {'>', {16,8,4,2,4,8,16}},   {'[', {14,8,8,8,8,8,14}},
+        {'\\', {16,8,8,4,2,2,1}},   {']', {14,2,2,2,2,2,14}},
+        {'_', {0,0,0,0,0,0,31}},    {'`', {8,4,0,0,0,0,0}},
+        {'{', {3,4,4,8,4,4,3}},     {'|', {4,4,4,4,4,4,4}},
+        {'}', {24,4,4,2,4,4,24}},
+#endif
     };
     int i;
     if (c >= '0' && c <= '9') {
         for (i = 0; i < 7; i++) out[i] = FONT_DIGIT[c - '0'][i];
-        return;
+        return 1;
     }
-    if (c == ' ') { for (i = 0; i < 7; i++) out[i] = 0; return; }
+    if (c == ' ') { for (i = 0; i < 7; i++) out[i] = 0; return 1; }
     for (i = 0; i < (int)(sizeof(LETTERS) / sizeof(LETTERS[0])); i++) {
-        if (LETTERS[i].c == c) { int j; for (j = 0; j < 7; j++) out[j] = LETTERS[i].r[j]; return; }
+        if (LETTERS[i].c == c) { int j; for (j = 0; j < 7; j++) out[j] = LETTERS[i].r[j]; return 1; }
     }
     for (i = 0; i < 7; i++) out[i] = FONT_UNKNOWN[i];
+    return 0;
 }
 
 #if defined(__vita__) && defined(VH_VITA_DIAGNOSTICS)
@@ -167,17 +208,12 @@ int PC_GpuBenchmarkPresent(const char *heading, const char *progress) {
 #endif
 
 #ifdef VH_VITA_DIAGNOSTICS
-void PC_GpuDrawSlowOverlay(SDL_Renderer *renderer) {
-    const char *slow = PC_ProfileSlowOverlay();
-    char label[64];
-    snprintf(label, sizeof(label), "BLEND %s%s%.45s", PC_VitaGpuBlendActive() ? "ON" : "OFF",
-             slow ? "  " : "", slow ? slow : "");
-
-    enum { SCALE = 2, X = 128, Y = 8 };
+static void DrawDiagLine(SDL_Renderer *renderer, const char *label, int y0) {
+    enum { SCALE = 2, X = 128 };
     SDL_Rect pixels[64 * 5 * 7];
     int count = 0;
     int len = strlen(label);
-    SDL_Rect background = {X - 3, Y - 3, len * 6 * SCALE + 6, 7 * SCALE + 6};
+    SDL_Rect background = {X - 3, y0 - 3, len * 6 * SCALE + 6, 7 * SCALE + 6};
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderFillRect(renderer, &background);
     for (int i = 0; i < len; i++) {
@@ -186,12 +222,129 @@ void PC_GpuDrawSlowOverlay(SDL_Renderer *renderer) {
         for (int y = 0; y < 7; y++) {
             for (int x = 0; x < 5; x++) {
                 if (rows[y] & (16 >> x))
-                    pixels[count++] = (SDL_Rect){X + (6 * i + x) * SCALE, Y + y * SCALE, SCALE, SCALE};
+                    pixels[count++] = (SDL_Rect){X + (6 * i + x) * SCALE, y0 + y * SCALE, SCALE, SCALE};
             }
         }
     }
     SDL_SetRenderDrawColor(renderer, 255, 235, 140, 255);
     SDL_RenderFillRects(renderer, pixels, count);
+}
+
+#if defined(__vita__) && defined(VH_VITA_PUBLIC_BETA)
+static void DrawSetupLines(const char *text, int y, unsigned limit) {
+    char buffer[61];
+    while (*text && limit--) {
+        size_t count = strlen(text);
+        if (count >= sizeof(buffer)) {
+            count = sizeof(buffer) - 1;
+            size_t space = count;
+            while (space && text[space] != ' ') --space;
+            if (space) count = space;
+        }
+        memcpy(buffer, text, count);
+        buffer[count] = '\0';
+        DrawDiagLine(s_renderer, buffer, y);
+        y += 25;
+        text += count;
+        while (*text == ' ') ++text;
+    }
+}
+
+int PC_GpuSetupRetry(const char *message, const char *discPath) {
+    int released = 0;
+    for (;;) {
+        SDL_SetRenderDrawColor(s_renderer, 10, 20, 32, 255);
+        SDL_RenderClear(s_renderer);
+        DrawDiagLine(s_renderer, "VANDAL HEARTS - GAME DATA SETUP", 72);
+        DrawSetupLines(message, 123, 5);
+        DrawDiagLine(s_renderer, "USA disc file", 261);
+        DrawSetupLines(discPath, 287, 3);
+        DrawDiagLine(s_renderer, "BIOS or KROM folder", 365);
+        DrawDiagLine(s_renderer, "ux0:data/vandalhearts/", 391);
+        DrawDiagLine(s_renderer, "@ Retry after copying the files       ~ Exit", 460);
+        SDL_RenderPresent(s_renderer);
+        /* Accept a fresh press only. A held button may have opened the app
+         * or may still be down after a previous failed retry. */
+        for (unsigned i = 0; i < 12; ++i) {
+            SDL_Event event;
+            while (SDL_PollEvent(&event))
+                if (event.type == SDL_QUIT) return 0;
+            SceCtrlData pad;
+            if (sceCtrlPeekBufferPositive(0, &pad, 1) > 0) {
+                unsigned buttons = pad.buttons & (SCE_CTRL_CIRCLE | SCE_CTRL_CROSS);
+                if (!buttons) released = 1;
+                else if (released && (buttons & SCE_CTRL_CROSS)) return 0;
+                else if (released && (buttons & SCE_CTRL_CIRCLE)) return 1;
+            }
+            SDL_Delay(16);
+        }
+    }
+}
+#endif
+
+#ifdef VH_VITA_WIDESCREEN
+static void DrawWideOverlay(SDL_Renderer *renderer) {
+    PC_VitaWideReport();
+    const char *label = PC_VitaWideOverlay();
+    if (!label) return;
+    char upper[65];
+    unsigned i = 0;
+    while (label[i] && i < sizeof(upper) - 1) {
+        upper[i] = toupper((unsigned char)label[i]);
+        i++;
+    }
+    upper[i] = '\0';
+    DrawDiagLine(renderer, upper, 122);
+}
+#endif
+
+#ifdef VH_SPU_ASYNC
+static void DrawMulticoreOverlay(SDL_Renderer *renderer) {
+    for (unsigned i = 0; i < 3; i++) {
+        const char *row = PC_MulticoreOverlay(i);
+        if (row) DrawDiagLine(renderer, row, 30 + 22 * i);
+    }
+}
+#endif
+
+#ifdef VH_VITA_RELEASE
+static void DrawReleaseFPS(SDL_Renderer *renderer) {
+    static Uint32 from;
+    static unsigned frames, fps;
+    if (!g_vhReleaseFPS) { from = frames = fps = 0; return; }
+    Uint32 now = SDL_GetTicks();
+    if (!from) from = now;
+    frames++;
+    if (now - from >= 1000) {
+        fps = frames * 1000 / (now - from);
+        frames = 0;
+        from = now;
+    }
+    char text[16];
+    snprintf(text, sizeof(text), "FPS %u", fps);
+    DrawDiagLine(renderer, text, 102);
+}
+#endif
+
+void PC_GpuDrawSlowOverlay(SDL_Renderer *renderer) {
+#ifdef VH_VITA_RELEASE
+    DrawReleaseFPS(renderer);
+    if (g_vhReleaseVerbose || g_pcProfile) {
+#endif
+    const char *slow = PC_ProfileSlowOverlay();
+    char label[64];
+    snprintf(label, sizeof(label), "BLEND %s%s%.45s", PC_VitaGpuBlendActive() ? "ON" : "OFF",
+             slow ? "  " : "", slow ? slow : "");
+    DrawDiagLine(renderer, label, 8);
+#ifdef VH_VITA_RELEASE
+    }
+#endif
+#ifdef VH_SPU_ASYNC
+    DrawMulticoreOverlay(renderer);
+#endif
+#ifdef VH_VITA_WIDESCREEN
+    DrawWideOverlay(renderer);
+#endif
 }
 #endif
 
@@ -658,8 +811,84 @@ static void drawDetail(int w, int h) {
     ovlText(w, h, px + (panelW - ovlTextPx(LEG, scale)) / 2, ty, scale, LEG, 150, 170, 190);
 }
 
+#ifdef VH_VITA_RELEASE
+/* One line of monospace help. The caller supplies room for the final NUL. */
+static const char *releaseWrapLine(const char *text, char *line, size_t cap) {
+    size_t end = strlen(text);
+    if (end >= cap) {
+        end = cap - 1;
+        while (end && text[end] != ' ') end--;
+        if (!end) end = cap - 1;
+    }
+    memcpy(line, text, end);
+    line[end] = '\0';
+    text += end;
+    while (*text == ' ') text++;
+    return text;
+}
+
+static void drawReleaseSettings(int w, int h) {
+    const int scale = 3, x = 130, y = 48, panelW = 700, panelH = 448, left = x + 27;
+    int count = PC_ReleaseMenuCount(), sel = PC_ReleaseMenuSelected(), top = 0;
+    enum { ROWS = 8, STEP = 34 };
+    if (sel >= ROWS) top = sel - ROWS + 1;
+    ovlPanelBox(w, h, x, y, panelW, panelH);
+    ovlFillRect(w, h, x + 2, y + 2, panelW - 4, 54, 42, 58, 84, 255);
+    ovlText(w, h, left, y + 17, scale, PC_ReleaseMenuTitle(), 231, 213, 158);
+    for (int i = top; i < count && i < top + ROWS; ++i) {
+        const char *value;
+        const char *label = PC_ReleaseMenuRow(i, &value);
+        int yy = y + 69 + STEP * (i - top);
+        if (i == sel) {
+            ovlFillRect(w, h, x + 8, yy - 5, panelW - 16, 30, 61, 83, 116, 255);
+            ovlText(w, h, x + 13, yy + 3, 2, ">", 239, 218, 157);
+        }
+        ovlText(w, h, left + 10, yy + 3, 2, label, 226, 226, 232);
+        if (value) ovlText(w, h, x + panelW - 27 - ovlTextPx(value, 2), yy + 3, 2,
+                           value, 235, 211, 155);
+    }
+    if (count > ROWS) {
+        int yy = y + 68 + top * 238 / (count - ROWS);
+        ovlFillRect(w, h, x + panelW - 10, y + 68, 2, 260, 86, 109, 137, 255);
+        ovlFillRect(w, h, x + panelW - 11, yy, 4, 22, 231, 213, 158, 255);
+    }
+    ovlFillRect(w, h, left, y + 345, panelW - 54, 1, 105, 118, 138, 255);
+    const char *help = PC_ReleaseMenuHelp();
+    char line[55];
+    for (int i = 0; i < 2 && *help; ++i) {
+        help = releaseWrapLine(help, line, sizeof(line));
+        ovlText(w, h, left, y + 351 + i * 16, 2, line, 206, 213, 224);
+    }
+    ovlText(w, h, left, y + 386, 2, PC_ReleaseMenuStatus(), 235, 211, 155);
+    ovlText(w, h, left, y + 403, 2, PC_ReleaseMenuClockLine(), 206, 213, 224);
+    ovlText(w, h, left, y + 428, 1, "D-PAD MOVE/EDIT    CIRCLE CONFIRM    CROSS BACK    * RESTART", 163, 181, 201);
+}
+
+void PC_ReleaseDrawMenu(void) {
+    static SDL_Texture *menu;
+    enum { W = 960, H = 544 };
+    if (!s_renderer) return;
+    if (menu && !PC_VitaGpuSyncMovieUpload(s_renderer)) return;
+    if (!menu) menu = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, W, H);
+    if (!menu) return;
+    void *pixels;
+    if (SDL_LockTexture(menu, NULL, &pixels, &s_texturePitch)) return;
+    s_rgbaScratch = pixels;
+    memset(pixels, 0, H * s_texturePitch);
+    PC_GpuDrawOverlay(W, H);
+    SDL_UnlockTexture(menu);
+    s_rgbaScratch = NULL;
+    SDL_SetRenderTarget(s_renderer, NULL);
+    SDL_RenderCopy(s_renderer, menu, NULL, NULL);
+    SDL_RenderPresent(s_renderer);
+}
+#endif
+
 void PC_GpuDrawOverlay(int w, int h) {
     switch (PC_OverlayScreen()) {
+#ifdef VH_VITA_RELEASE
+    case OVL_SCREEN_SETTINGS: if (w == 960 && h == 544) drawReleaseSettings(w, h); break;
+#endif
     case OVL_SCREEN_SAVES:   drawSaves(w, h);   break;
     case OVL_SCREEN_CONFIRM: drawConfirm(w, h); break;
     case OVL_SCREEN_DETAIL:  drawDetail(w, h);  break;
@@ -846,6 +1075,9 @@ static const unsigned short *s_movieOverlay = NULL;
 static const unsigned char  *s_movieOverlayRGB = NULL;   /* HD video: direct RGB24 (w*h*3, top-down) */
 static int s_movieOvW = 0, s_movieOvH = 0;
 void PC_GpuSetMovieOverlay(const unsigned short *bgr555, int w, int h) {
+#ifdef VH_VITA_H264
+    if (!bgr555) PC_GpuVitaMovieClear();
+#endif
     s_movieOverlay = bgr555; s_movieOverlayRGB = NULL; s_movieOvW = w; s_movieOvH = h;
 }
 /* Pump + drain SDL events -- SDL_QUIT (close button / Ctrl+C) exits immediately; Escape asks first
@@ -928,12 +1160,24 @@ int PC_GpuVitaMovieUpload(const unsigned char *nv12, int w, int h) {
 #endif
     if (!s_renderer) return 0;
     if (!s_movieNV12 || s_nvW != w || s_nvH != h) {
-        if (s_movieNV12) SDL_DestroyTexture(s_movieNV12);
+        SDL_RendererInfo info;
+        int nativeNV12 = 0;
+        if (!SDL_GetRendererInfo(s_renderer, &info) && (info.flags & SDL_RENDERER_ACCELERATED))
+            for (unsigned i = 0; i < info.num_texture_formats; i++)
+                nativeNV12 |= info.texture_formats[i] == SDL_PIXELFORMAT_NV12;
+        if (!nativeNV12) {
+            PC_LOG("[h264] display backend has no native NV12 texture format\n");
+            return 0;
+        }
+        PC_GpuVitaMovieClear();
         s_movieNV12 = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_NV12,
                                         SDL_TEXTUREACCESS_STREAMING, w, h);
         s_nvW = w;
         s_nvH = h;
     }
+#ifdef VH_VITA_GPU
+    else if (s_nvReady && !PC_VitaGpuSyncMovieUpload(s_renderer)) return 0;
+#endif
     ok = s_movieNV12 &&
          SDL_UpdateNVTexture(s_movieNV12, NULL, nv12, w, nv12 + w * h, w) == 0;
     if (ok) s_nvReady = 1;
@@ -944,6 +1188,8 @@ int PC_GpuVitaMovieUpload(const unsigned char *nv12, int w, int h) {
 
 void PC_GpuVitaMovieClear(void) {
     s_nvReady = 0;
+    if (s_movieNV12) SDL_DestroyTexture(s_movieNV12);
+    s_movieNV12 = NULL;
 }
 
 static int PresentVitaMovie(void) {
@@ -962,15 +1208,22 @@ static int PresentVitaMovie(void) {
     dst.x = (w - dst.w) / 2;
     dst.y = (h - dst.h) / 2;
     SDL_SetRenderDrawColor(s_renderer, 0, 0, 0, 255);
-    SDL_RenderClear(s_renderer);
-    if (SDL_RenderCopy(s_renderer, s_movieNV12, NULL, &dst)) {
+    if (SDL_RenderClear(s_renderer) || SDL_RenderCopy(s_renderer, s_movieNV12, NULL, &dst)) {
+        PC_VitaVideoPresentFailed();
         PC_PROFILE_END(PCP_PRESENT, timer);
         return 0;
     }
+#ifdef VH_VITA_WIDESCREEN
+    PC_VitaWidePresentBlocked("FMV uses its original aspect");
+#endif
 #ifdef VH_VITA_DIAGNOSTICS
     PC_GpuDrawSlowOverlay(s_renderer);
 #endif
     SDL_RenderPresent(s_renderer);
+    PC_VitaVideoPresented();
+#ifdef VH_SPU_ASYNC
+    PC_MulticorePresented();
+#endif
     PC_PROFILE_END(PCP_PRESENT, timer);
     return 1;
 }
@@ -1020,6 +1273,10 @@ void PC_GpuPresent(unsigned short *vram, int vramW, int vramH,
         if (!PC_OverlayIsOpen() && PC_VitaGpuPresent(&display)) return;
         PC_VitaGpuAccess(&display, 0);
     }
+#endif
+#ifdef VH_VITA_WIDESCREEN
+    if (s_movieOverlay || s_movieOverlayRGB) PC_VitaWidePresentBlocked("FMV uses its original aspect");
+    else if (PC_OverlayIsOpen()) PC_VitaWidePresentBlocked("options overlay");
 #endif
 
 #ifdef __vita__
@@ -1131,8 +1388,14 @@ void PC_GpuPresent(unsigned short *vram, int vramW, int vramH,
 
 #ifdef VH_VITA_DIAGNOSTICS
     const char *slow = PC_ProfileSlowOverlay();
+#ifdef VH_VITA_RELEASE
+    if (g_vhReleaseVerbose || g_pcProfile) {
+#endif
     osdDrawText(w, h, 4, 4, 1, PC_VitaGpuBlendActive() ? "BLEND ON" : "BLEND OFF", 255, 235, 140, 1);
     if (slow) osdDrawText(w, h, 4, 14, 1, slow, 255, 235, 140, 1);
+#ifdef VH_VITA_RELEASE
+    }
+#endif
 #endif
     if (PC_OverlayIsOpen()) PC_GpuDrawOverlay(w, h);   /* options overlay, on top */
     PC_PROFILE_END(PCP_CONVERT, profileStart);
@@ -1187,7 +1450,10 @@ void PC_GpuPresent(unsigned short *vram, int vramW, int vramH,
         SDL_RenderClear(s_renderer);
         dst.x = vpX; dst.y = vpY; dst.w = vpW; dst.h = vpH;
 #ifdef __vita__
-        SDL_RenderCopy(s_renderer, s_presentTexture, NULL, &dst);
+        if (SDL_RenderCopy(s_renderer, s_presentTexture, NULL, &dst) && s_movieOverlay) {
+            PC_PROFILE_END(PCP_PRESENT, profileStart);
+            return;
+        }
 #else
         /* s_rgbaScratch is bottom-up to preserve the original GL path and overlay addressing. */
         SDL_RenderCopyEx(s_renderer, s_presentTexture, NULL, &dst, 0.0, NULL, SDL_FLIP_VERTICAL);
@@ -1203,10 +1469,23 @@ void PC_GpuPresent(unsigned short *vram, int vramW, int vramH,
     }
     if (s_ptTime) pt2 = presentNowMs();
 #if defined(__APPLE__) || defined(__vita__)
+#ifdef VH_SPU_ASYNC
+    DrawMulticoreOverlay(s_renderer);
+#endif
+#ifdef VH_VITA_WIDESCREEN
+    DrawWideOverlay(s_renderer);
+#endif
+#ifdef VH_VITA_RELEASE
+    DrawReleaseFPS(s_renderer);
+#endif
     SDL_RenderPresent(s_renderer);
+#ifdef VH_SPU_ASYNC
+    PC_MulticorePresented();
+#endif
 #else
     SDL_GL_SwapWindow(s_window);
 #endif
+    if (s_movieOverlay) PC_CdMoviePresented();
     PC_PROFILE_END(PCP_PRESENT, profileStart);
     if (s_ptTime) {
         pt3 = presentNowMs();

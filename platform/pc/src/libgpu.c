@@ -7,13 +7,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef VH_WIDE_VALIDATE
+#include <SDL2/SDL.h>
+#endif
 
 #include "PsyQ/libgpu.h"
 #include "pc_lang.h"       /* PC_LangPatchFwdUpload: pack glyphs stamped into the F_WD sheet upload */
 #include "pc_platform.h"
 #include "pc_profile.h"
+#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)
+#include "pc_vita_wide.h"
+#include "pc_vita_wide_geometry.h"
+#endif
 #ifdef VH_VITA_GPU
 #include "pc_vita_gpu.h"
+#ifdef VH_MULTICORE_V2
+#include <SDL2/SDL.h>
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#endif
+#endif
 static unsigned transfers[4], transferBytes[4];
 static void CountTransfer(unsigned operation, const RECT *rect) {
 #ifdef VH_FRAME_PROFILE
@@ -234,10 +247,24 @@ int ClearImage(RECT *rect, u_char r, u_char g, u_char b) {
 
 static void *s_otPtr[PC_OT_MAX_TOKENS];
 static unsigned char s_otIsBucket[PC_OT_MAX_TOKENS];
+#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)
+static unsigned char s_otWorld[PC_OT_MAX_TOKENS];
+enum { OT_WORLD = 1, OT_PANORAMA = 2, OT_FADE = 3, OT_PORTRAIT = 4 };
+#endif
 static u32 s_otTokens;      /* highest token minted this frame; 0 = none */
 static int s_otOverflowed;  /* latched, so the warning prints once per frame */
 
-void PC_OtResetTokens(void) { s_otTokens = 0; s_otOverflowed = 0; }   /* non-static: the trace replay mints its own chains (pc_gpu_internal.h) */
+#if defined(VH_VITA_GPU) && defined(VH_MULTICORE_V2)
+static void VitaRenderJoin(void);
+#endif
+
+void PC_OtResetTokens(void) {
+#if defined(VH_VITA_GPU) && defined(VH_MULTICORE_V2)
+    VitaRenderJoin();
+#endif
+    s_otTokens = 0;
+    s_otOverflowed = 0;
+}
 
 /* Mint a token for `p`. On overflow returns 0 (end of chain), which drops the tail of that bucket
  * rather than corrupting memory, and warns once per frame: silently losing primitives would look
@@ -254,6 +281,9 @@ u32 PC_OtMint(void *p, int isBucket) {
     s_otTokens++;
     s_otPtr[s_otTokens] = p;
     s_otIsBucket[s_otTokens] = (unsigned char)isBucket;
+#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)
+    s_otWorld[s_otTokens] = 0;
+#endif
     return s_otTokens;
 }
 
@@ -291,6 +321,32 @@ void AddPrim(void *ot, void *p) {
     ((P_TAG *)ot)->tag = PC_OtMint(p, 0);
     PC_PROFILE_END(PCP_SUBMIT, profileStart);
 }
+
+#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)
+void PC_VitaWideAddWorldPrim(void *bucket, void *packet) {
+    AddPrim(bucket, packet);
+    u32 token = ((P_TAG *)bucket)->tag;
+    if (token) s_otWorld[token] = OT_WORLD;
+}
+
+void PC_VitaWideAddPanoramaPrim(void *bucket, void *packet) {
+    AddPrim(bucket, packet);
+    u32 token = ((P_TAG *)bucket)->tag;
+    if (token) s_otWorld[token] = OT_PANORAMA;
+}
+
+void PC_VitaWideAddFadePrim(void *bucket, void *packet) {
+    AddPrim(bucket, packet);
+    u32 token = ((P_TAG *)bucket)->tag;
+    if (token) s_otWorld[token] = OT_FADE;
+}
+
+void PC_VitaAddPortraitPrim(void *bucket, void *packet) {
+    AddPrim(bucket, packet);
+    u32 token = ((P_TAG *)bucket)->tag;
+    if (token) s_otWorld[token] = OT_PORTRAIT;
+}
+#endif
 
 /* VRAM snapshot probe: writes the full 1024x512 VRAM as a binary PPM (BGR555 -> RGB888). Triggers:
  * `kill -USR2 <pid>` snaps the current frame (the handler only sets a flag; fopen is not signal-safe),
@@ -388,6 +444,12 @@ typedef struct {
     int page, clut;
     unsigned char r, g, b, textured, semi, abr, tile, type, empty;
     unsigned short patchEnd;
+#ifdef VH_VITA_WIDESCREEN
+    unsigned char world;
+#endif
+#ifdef VH_MULTICORE_V2
+    int left, top, right, bottom;
+#endif
 } VitaDrawCommand;
 static VitaDrawCommand s_vitaCommands[4096];
 
@@ -442,6 +504,12 @@ static int VitaPatchBounds(int from, int to, RECT *patch, int requireStable) {
         const VitaDrawCommand *c = &s_vitaCommands[i];
         if (c->empty) continue;
         if (requireStable && c->textured && !PC_VitaGpuStableSource(c->page, c->clut)) return 0;
+#ifdef VH_MULTICORE_V2
+        if (c->left < left) left = c->left;
+        if (c->top < top) top = c->top;
+        if (c->right > right) right = c->right;
+        if (c->bottom > bottom) bottom = c->bottom;
+#else
         for (int j = 0; j < 4; j++) {
             int x = c->verts[j].x + c->ctx.ofsX;
             int y = c->verts[j].y + c->ctx.ofsY;
@@ -451,6 +519,7 @@ static int VitaPatchBounds(int from, int to, RECT *patch, int requireStable) {
             if (y - 1 < top) top = y - 1;
             if (y + 2 > bottom) bottom = y + 2;
         }
+#endif
     }
     if (left < clip->x) left = clip->x;
     if (top < clip->y) top = clip->y;
@@ -460,7 +529,7 @@ static int VitaPatchBounds(int from, int to, RECT *patch, int requireStable) {
     return 1;
 }
 
-static void DrawVitaCpuRange(int from, int to) {
+static void DrawVitaCpuRangeWithCenter(int from, int to, int dense) {
     RECT patch;
     int patched = 0;
     if (from == to) return;
@@ -479,6 +548,11 @@ static void DrawVitaCpuRange(int from, int to) {
             break;
         }
     }
+#ifdef VH_VITA_WIDESCREEN
+    if (dense) PC_VitaGpuDensePatchBounds(&s_drawEnv.clip, &patch);
+#else
+    (void)dense;
+#endif
     patched = PC_VitaGpuPatchBegin(&s_drawEnv.clip, &patch);
     if (!patched) GPU_ACCESS(&s_drawEnv.clip, 1);
     for (int i = from; i < to; i++) {
@@ -494,8 +568,14 @@ static void DrawVitaCpuRange(int from, int to) {
         PC_PROFILE_END(PCP_GXM_TRANSLUCENT, timer);
     }
     if (patched) PC_VitaGpuPatchEnd(&patch);
+#ifdef VH_VITA_WIDESCREEN
+    if (dense) PC_VitaGpuDensePatchCenter(&s_drawEnv.clip);
+#endif
 }
 
+static void DrawVitaCpuRange(int from, int to) {
+    DrawVitaCpuRangeWithCenter(from, to, 0);
+}
 
 static int ProjectedQuadIsDegenerate(const RVert v[4]) {
     int64_t dx = (int64_t)v[2].x - v[1].x, dy = (int64_t)v[2].y - v[1].y;
@@ -563,26 +643,58 @@ static void PlanEffectPatches(int count, unsigned translucent) {
     }
 }
 
-/* Capture drawing state in OT order before submitting anything. GPU runs
- * and software ranges then execute in that same order against coherent VRAM. */
-static VitaGpuResult TryVitaDraw(unsigned int token) {
-    const int benchmark = TrcHardwareReplay();
-    int page = s_drawModeTPage, abr = s_drawModeAbr;
+#ifdef VH_VITA_WIDESCREEN
+/* Opt-in experiment for effect-heavy and source-stable ordering tables.
+ * Execute their exact native raster in one mapped patch instead of
+ * bouncing between many native/HD scenes and local fallback patches. */
+static int DenseEffectPatch(int count, unsigned translucent) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *setting = getenv("VH_GXM_DENSE_EFFECT_PATCH");
+        enabled = setting && !strcmp(setting, "1");
+    }
+    if (!enabled || count < 128 || count > 1024 || translucent < 24) return 0;
+    RECT patch;
+    if (!VitaPatchBounds(0, count, &patch, 1) || patch.w <= 0 || patch.h <= 0) return 0;
+    s_vitaCommands[0].patchEnd = count;
+    PC_VitaGpuDenseEffectPatch();
+    return 1;
+}
+#endif
+typedef struct {
+    unsigned token;
+    RenderCtx ctx;
+    int page, abr, count;
+    unsigned translucent;
+    VitaGpuResult result;
+} VitaDrawPlan;
+
+static VitaDrawPlan VitaPlan(unsigned token, const DRAWENV *env, int dither) {
+    return (VitaDrawPlan){.token = token, .page = s_drawModeTPage, .abr = s_drawModeAbr,
+        .ctx = {
+            .clipX = env->clip.x, .clipY = env->clip.y,
+            .clipW = env->clip.w, .clipH = env->clip.h, .scale = 1,
+            .ofsX = env->ofs[0], .ofsY = env->ofs[1], .dither = dither,
+            .twMaskX = s_twMaskX, .twMaskY = s_twMaskY, .twOffX = s_twOffX, .twOffY = s_twOffY
+        }
+    };
+}
+
+/* Resolve packets into an ordered geometry list. No VRAM or GXM access. */
+static VitaGpuResult DecodeVitaDraw(VitaDrawPlan *plan) {
+    unsigned token = plan->token;
+    int page = plan->page, abr = plan->abr;
     int steps = 0, count = 0;
     unsigned translucent = 0;
-    RenderCtx ctx = {
-        .clipX = s_drawEnv.clip.x, .clipY = s_drawEnv.clip.y,
-        .clipW = s_drawEnv.clip.w, .clipH = s_drawEnv.clip.h, .scale = 1,
-        .ofsX = s_drawEnv.ofs[0], .ofsY = s_drawEnv.ofs[1], .dither = s_drawModeDither,
-        .twMaskX = s_twMaskX, .twMaskY = s_twMaskY, .twOffX = s_twOffX, .twOffY = s_twOffY
-    };
-    if (HiresActive() || (TrcReplaying() && !benchmark) || !PC_VitaGpuBegin(&s_drawEnv.clip)) return VITA_GPU_STATE;
-    PcProfileTime decode = PC_PROFILE_START();
+    RenderCtx ctx = plan->ctx;
     while (token) {
         int bucket = 0, textured = 0, texture = page, clut = 0, semi, tile = 0;
         P_TAG *tag = PC_OtResolve(token, &bucket);
         RVert verts[4];
         if (!tag || ++steps >= PC_OT_MAX_TOKENS) return VITA_GPU_PACKET;
+#ifdef VH_VITA_WIDESCREEN
+        int world = s_otWorld[token];
+#endif
         token = tag->tag;
         if (bucket) continue;
         semi = PC_GPU_IS_SEMI(tag) != 0;
@@ -648,10 +760,217 @@ static VitaGpuResult TryVitaDraw(unsigned int token) {
             .abr = textured ? ((texture >> 5) & 3) : abr
         };
         if (tile) s_vitaCommands[count].ctx.dither = 0; /* FillRect ignores dithering. */
+#ifdef VH_VITA_WIDESCREEN
+        s_vitaCommands[count].world = world;
+#endif
         translucent += textured && semi && !s_vitaCommands[count].empty;
+#ifdef VH_MULTICORE_V2
+        VitaDrawCommand *cmd = &s_vitaCommands[count];
+        cmd->left = verts[0].x + ctx.ofsX - 1;
+        cmd->top = verts[0].y + ctx.ofsY - 1;
+        cmd->right = cmd->left + 3;
+        cmd->bottom = cmd->top + 3;
+        /* Include the DDA edge rounding margin used by VitaPatchBounds. */
+        for (int i = 1; i < 4; ++i) {
+            int x = verts[i].x + ctx.ofsX, y = verts[i].y + ctx.ofsY;
+            if (x - 1 < cmd->left) cmd->left = x - 1;
+            if (y - 1 < cmd->top) cmd->top = y - 1;
+            if (x + 2 > cmd->right) cmd->right = x + 2;
+            if (y + 2 > cmd->bottom) cmd->bottom = y + 2;
+        }
+#endif
         memcpy(s_vitaCommands[count++].verts, verts, sizeof(verts));
     }
-    PlanEffectPatches(count, translucent);
+    plan->ctx = ctx;
+    plan->page = page;
+    plan->abr = abr;
+    plan->count = count;
+    plan->translucent = translucent;
+    return VITA_GPU_OK;
+}
+
+#ifdef VH_MULTICORE_V2
+static struct {
+    SDL_Thread *thread;
+    SDL_sem *request, *done;
+    VitaDrawPlan input, plan;
+    int tried, pending, stop;
+    unsigned jobs, ready;
+    Uint64 work, dispatch, wait, frequency;
+    int threadId;
+} s_renderPrep;
+
+static int VitaRenderWorker(void *unused) {
+    (void)unused;
+#ifdef __vita__
+    s_renderPrep.threadId = sceKernelGetThreadId();
+#endif
+    for (;;) {
+        SDL_SemWait(s_renderPrep.request);
+        if (s_renderPrep.stop) return 0;
+        Uint64 start = SDL_GetPerformanceCounter();
+        s_renderPrep.plan = s_renderPrep.input;
+        s_renderPrep.plan.result = DecodeVitaDraw(&s_renderPrep.plan);
+        s_renderPrep.work += SDL_GetPerformanceCounter() - start;
+        SDL_SemPost(s_renderPrep.done);
+    }
+}
+
+static void VitaRenderJoin(void) {
+    if (!s_renderPrep.pending) return;
+    Uint64 start = SDL_GetPerformanceCounter();
+    if (SDL_SemTryWait(s_renderPrep.done) == 0) s_renderPrep.ready++;
+    else SDL_SemWait(s_renderPrep.done);
+    s_renderPrep.wait += SDL_GetPerformanceCounter() - start;
+    s_renderPrep.pending = 0;
+}
+
+static void VitaRenderShutdown(void) {
+    if (s_renderPrep.thread) {
+        VitaRenderJoin();
+        s_renderPrep.stop = 1;
+        SDL_SemPost(s_renderPrep.request);
+        SDL_WaitThread(s_renderPrep.thread, NULL);
+        s_renderPrep.thread = NULL;
+    }
+    if (s_renderPrep.request) SDL_DestroySemaphore(s_renderPrep.request);
+    if (s_renderPrep.done) SDL_DestroySemaphore(s_renderPrep.done);
+    s_renderPrep.request = s_renderPrep.done = NULL;
+}
+
+static void VitaRenderDispatch(VitaDrawPlan plan) {
+    if (!s_renderPrep.tried) {
+        s_renderPrep.tried = 1;
+        const char *setting = getenv("VH_RENDER_WORKER");
+        if (!setting || strcmp(setting, "1")) return;
+        s_renderPrep.frequency = SDL_GetPerformanceFrequency();
+        s_renderPrep.request = SDL_CreateSemaphore(0);
+        s_renderPrep.done = SDL_CreateSemaphore(0);
+        if (s_renderPrep.request && s_renderPrep.done)
+            s_renderPrep.thread = SDL_CreateThread(VitaRenderWorker, "VH OT decode", NULL);
+        if (!s_renderPrep.thread || atexit(VitaRenderShutdown)) VitaRenderShutdown();
+        PC_LOG("[render-worker] enabled=%d\n", s_renderPrep.thread != NULL);
+    }
+    if (!s_renderPrep.thread || s_renderPrep.pending) return;
+    Uint64 start = SDL_GetPerformanceCounter();
+    s_renderPrep.input = plan;
+    s_renderPrep.pending = 1;
+    s_renderPrep.jobs++;
+    SDL_SemPost(s_renderPrep.request);
+    s_renderPrep.dispatch += SDL_GetPerformanceCounter() - start;
+}
+
+/* The engine lends its completed OT from the end of packet construction
+ * through VSync. It joins before either path consumes or reuses packets. */
+void PC_VitaPrepareOT(const unsigned int *ot, const DRAWENV *env) {
+    if (PC_VitaGpuEnabled())
+        VitaRenderDispatch(VitaPlan(((const P_TAG *)ot)->tag, env, env->dtd != 0));
+}
+
+#ifdef __vita__
+void PC_VitaRenderWorkerReport(int report) {
+    static uint64_t previousRun;
+    if (!s_renderPrep.thread || s_renderPrep.pending) return;
+    double us = 1000000.0 / s_renderPrep.frequency;
+    SceKernelThreadInfo info = {.size = sizeof(info)};
+    int ok = s_renderPrep.threadId && !sceKernelGetThreadInfo(s_renderPrep.threadId, &info);
+    if (report)
+        PC_LOG("[render-worker] jobs=%u readyAtJoin=%u jobUs=%.0f dispatchUs=%.0f joinUs=%.0f "
+               "overlapEstimateUs=%.0f cpuOk=%d lastCore=%d runDelta=%llu\n",
+               s_renderPrep.jobs, s_renderPrep.ready, us * s_renderPrep.work, us * s_renderPrep.dispatch,
+               us * s_renderPrep.wait,
+               us * ((double)s_renderPrep.work - s_renderPrep.dispatch - s_renderPrep.wait),
+               ok, ok ? info.lastExecutedCpuId : -1,
+               (unsigned long long)(ok && previousRun ? info.runClocks - previousRun : 0));
+    if (ok) previousRun = info.runClocks;
+    s_renderPrep.jobs = s_renderPrep.ready = 0;
+    s_renderPrep.work = s_renderPrep.dispatch = s_renderPrep.wait = 0;
+}
+#endif
+#endif
+
+/* GPU runs and software ranges execute in OT order against coherent VRAM. */
+static VitaGpuResult StageVitaCommand(const VitaDrawCommand *c, const RenderCtx *ctx) {
+#ifdef VH_VITA_WIDESCREEN
+    if (c->world == OT_PORTRAIT && c->textured && !c->semi)
+        return PC_VitaGpuPortrait(ctx, c->verts, c->r, c->g, c->b, c->page, c->clut);
+    if (c->world == OT_PANORAMA && c->textured && !c->semi && !TrcRecording() && !TrcReplaying())
+        return PC_VitaGpuPanorama(ctx, c->verts, c->r, c->g, c->b, c->page, c->clut);
+#endif
+    return PC_VitaGpuQuad(ctx, c->verts, c->r, c->g, c->b, c->textured, c->page, c->clut, c->semi, c->abr);
+}
+
+#ifdef VH_VITA_WIDESCREEN
+static VitaGpuResult StageWideCommand(const VitaDrawCommand *c, int shift) {
+    if (c->world != OT_FADE && !PC_VitaWideHitsWing(c->left + 1 - c->ctx.clipX + shift, c->top + 1 - c->ctx.clipY,
+                            c->right - 2 - c->ctx.clipX + shift, c->bottom - 2 - c->ctx.clipY))
+        return VITA_GPU_OK;
+    if (c->textured && !PC_VitaGpuStableSource(c->page, c->clut))
+        return VITA_GPU_FEEDBACK;
+    RenderCtx ctx = c->ctx;
+    ctx.ofsX += shift;
+    const RVert *v = c->verts;
+    RVert fade[4];
+    if (c->world == OT_FADE) {
+        if (c->textured || v[0].x != 0 || v[2].x != 0 || v[1].x != 320 || v[3].x != 320 ||
+            v[0].y != 0 || v[1].y != 0 || v[2].y != 240 || v[3].y != 240)
+            return VITA_GPU_STATE;
+        memcpy(fade, v, sizeof(fade));
+        fade[0].x = fade[2].x = -54;
+        fade[1].x = fade[3].x = 374;
+        v = fade;
+    }
+    VitaGpuResult result = PC_VitaWideQueue(&ctx, v, c->r, c->g, c->b, c->textured,
+                                            c->page, c->clut, c->semi, c->abr,
+                                            c->world == OT_PANORAMA && c->textured && !c->semi);
+    return result == VITA_GPU_EMPTY ? VITA_GPU_OK : result;
+}
+
+static VitaGpuResult StageWideCommands(int count) {
+    for (int i = 0; i < count; ++i) {
+        const VitaDrawCommand *c = &s_vitaCommands[i];
+        /* Native clipping can mark a valid wing quad empty. */
+        if (!c->world || c->world == OT_PORTRAIT) continue;
+        VitaGpuResult result = StageWideCommand(c, 0);
+        if (result == VITA_GPU_OK && c->world == OT_PANORAMA && PC_VitaWidePanoramaFirst(c->verts[0].x))
+            result = StageWideCommand(c, -128);
+        if (result != VITA_GPU_OK) return result;
+    }
+    return VITA_GPU_OK;
+}
+#endif
+
+static VitaGpuResult TryVitaDraw(unsigned int token) {
+    PcProfileTime core = PC_PROFILE_START();
+    const int benchmark = TrcHardwareReplay();
+    VitaDrawPlan plan = VitaPlan(token, &s_drawEnv, s_drawModeDither);
+    int useGpu = !HiresActive() && (!TrcReplaying() || benchmark);
+#ifdef VH_MULTICORE_V2
+    if (useGpu && PC_VitaGpuEnabled()) VitaRenderDispatch(plan);
+#endif
+    useGpu = useGpu && PC_VitaGpuBegin(&s_drawEnv.clip);
+    PcProfileTime decode = PC_PROFILE_START();
+#ifdef VH_MULTICORE_V2
+    if (s_renderPrep.pending) {
+        VitaRenderJoin();
+        const VitaDrawPlan *input = &s_renderPrep.input;
+        if (input->token == token && input->page == plan.page && input->abr == plan.abr &&
+            memcmp(&input->ctx, &plan.ctx, sizeof(plan.ctx)) == 0)
+            plan = s_renderPrep.plan;
+        else if (useGpu) plan.result = DecodeVitaDraw(&plan);
+    } else
+#endif
+    if (useGpu) plan.result = DecodeVitaDraw(&plan);
+    if (!useGpu || plan.result != VITA_GPU_OK) {
+        PC_PROFILE_END(PCP_OT_DECODE, decode);
+        PC_PROFILE_END(PCP_GXM_DRAW_CORE, core);
+        return useGpu ? plan.result : VITA_GPU_STATE;
+    }
+    int count = plan.count, dense = 0;
+#ifdef VH_VITA_WIDESCREEN
+    dense = DenseEffectPatch(count, plan.translucent);
+#endif
+    if (!dense) PlanEffectPatches(count, plan.translucent);
     PC_PROFILE_END(PCP_OT_DECODE, decode);
     /* Defer adjacent software work until the next actual GPU submission.
      * Atlas staging can run ahead because it excludes writes to this draw page. */
@@ -685,8 +1004,7 @@ static VitaGpuResult TryVitaDraw(unsigned int token) {
             const VitaDrawCommand *c = &s_vitaCommands[end];
             if (c->empty) continue;
             if (benchmark) PC_VitaGpuBenchBatch(c->type);
-            reason = PC_VitaGpuQuad(&c->ctx, c->verts, c->r, c->g, c->b,
-                                   c->textured, c->page, c->clut, c->semi, c->abr);
+            reason = StageVitaCommand(c, &c->ctx);
             if (reason == VITA_GPU_EMPTY) { s_vitaCommands[end].empty = 1; continue; }
             if (reason != VITA_GPU_OK) break;
             if (!staged) stagedFirst = end;
@@ -745,11 +1063,299 @@ static VitaGpuResult TryVitaDraw(unsigned int token) {
         }
         first = end;
     }
-    DrawVitaCpuRange(cpuFirst, count);
-    s_drawModeTPage = page; s_drawModeAbr = abr; s_drawModeDither = ctx.dither;
-    s_twMaskX = ctx.twMaskX; s_twMaskY = ctx.twMaskY;
-    s_twOffX = ctx.twOffX; s_twOffY = ctx.twOffY;
+    DrawVitaCpuRangeWithCenter(cpuFirst, count, dense);
+    PC_PROFILE_END(PCP_GXM_DRAW_CORE, core);
+#ifdef VH_VITA_WIDESCREEN
+    if (PC_VitaWideBegin(&s_drawEnv.clip)) {
+        VitaGpuResult result = StageWideCommands(count);
+        if (result == VITA_GPU_ATLAS && PC_VitaWideRetry())
+            result = StageWideCommands(count);
+        PC_VitaWideEnd(result);
+    }
+#endif
+    s_drawModeTPage = plan.page; s_drawModeAbr = plan.abr; s_drawModeDither = plan.ctx.dither;
+    s_twMaskX = plan.ctx.twMaskX; s_twMaskY = plan.ctx.twMaskY;
+    s_twOffX = plan.ctx.twOffX; s_twOffY = plan.ctx.twOffY;
     return VITA_GPU_OK;
+}
+#endif
+
+#ifdef VH_WIDE_VALIDATE
+enum { HOST_WIDE_STRIDE = WIDE_WIDTH + 2 };
+static unsigned short s_hostWide[2][WIDE_HEIGHT][HOST_WIDE_STRIDE];
+static unsigned s_hostQuads, s_hostAttempts, s_hostFrames;
+static unsigned s_hostBlendQuads, s_hostFades, s_hostPageBlends[2], s_hostPageFades[2];
+static unsigned s_hostFadeFlags, s_hostPageFadeFlags[2];
+static unsigned s_hostScope, s_hostPageScope[2], s_hostPageQuads[2];
+static const char *s_hostWideDir;
+static const char *s_hostScene, *s_hostPageScene[2];
+static int s_hostWideActive, s_hostDrawPage, s_hostScale = 2, s_hostBaseline;
+static uint64_t s_hostStart, s_hostTimes, s_hostDigest = 14695981039346656037ULL;
+static unsigned s_hostSamples;
+static unsigned short s_hostVramCheck[VRAM_H][VRAM_W];
+static int s_hostCheckNative;
+static FILE *s_hostAtlasTrace;
+static FILE *s_hostPortraitTrace;
+static const char *s_hostPortraitDir;
+static unsigned s_hostPortraitFrame, s_hostPortraitFirst;
+static int s_hostPortraitSample, s_hostPortraitX, s_hostPortraitY;
+
+static void HostPortraitPacket(const RenderCtx *ctx, const POLY_FT4 *q, const RVert v[4], int semi) {
+    if (!s_hostPortraitTrace) return;
+    fprintf(s_hostPortraitTrace, "%u %u %u %d %d %d", s_hostPortraitFrame, q->tpage, q->clut,
+            semi, ctx->ofsX, ctx->ofsY - s_drawEnv.clip.y);
+    for (int i = 0; i < 4; i++)
+        fprintf(s_hostPortraitTrace, " %d %d %d %d", v[i].x, v[i].y, v[i].u, v[i].v);
+    fputc('\n', s_hostPortraitTrace);
+    if (abs(v[1].x - v[0].x) < 40) {
+        if (!s_hostPortraitFirst) s_hostPortraitFirst = s_hostPortraitFrame;
+    } else if (!s_hostPortraitSample) {
+        s_hostPortraitX = SDL_min(v[0].x, v[1].x) + ctx->ofsX;
+        s_hostPortraitY = v[0].y + ctx->ofsY - s_drawEnv.clip.y;
+        s_hostPortraitSample = 1;
+    }
+}
+
+static void HostPortraitCapture(void) {
+    if (!s_hostPortraitSample || !s_hostPortraitFirst ||
+        s_hostPortraitFrame - s_hostPortraitFirst >= 48) return;
+    int x = s_hostPortraitX, y = s_hostPortraitY;
+    if (x < 0 || y < 0 || x + 48 > 320 || y + 48 > 240 ||
+        s_drawEnv.clip.w != 320 || s_drawEnv.clip.h != 240) return;
+    size_t bytes;
+    const unsigned short *hires = PC_GpuHiresBytes(&bytes);
+    for (int scale = 1; scale <= 2; scale++) {
+        int row0 = (s_drawEnv.clip.y + y) * scale;
+        int pitch = VRAM_W * scale, size = 48 * scale;
+        if (scale == 2 && (!hires || bytes < (size_t)(row0 + size) * pitch * sizeof(*hires)))
+            return;
+        const unsigned short *src = scale == 1 ? &PC_GpuVram()[row0][x] :
+                                    hires + row0 * pitch + x * scale;
+        char path[1024];
+        int n = snprintf(path, sizeof(path), "%s/portrait-%04u-%dx.ppm",
+                         s_hostPortraitDir, s_hostPortraitFrame, scale);
+        if (n < 0 || n >= sizeof(path)) return;
+        FILE *f = fopen(path, "wb");
+        if (!f) { perror(path); return; }
+        fprintf(f, "P6\n%d %d\n255\n", size, size);
+        for (int row = 0; row < size; row++)
+            for (int col = 0; col < size; col++)
+                for (int c = 0; c < 3; c++) {
+                    unsigned v = (src[row * pitch + col] >> (5 * c)) & 31;
+                    fputc((v << 3) | (v >> 2), f);
+                }
+        fclose(f);
+    }
+}
+
+static void HostAtlasTrace(char pass, const RenderCtx *ctx, const POLY_FT4 *q, const RVert v[4], int semi) {
+    if (!s_hostAtlasTrace) return;
+    int u0 = 255, u1 = 0, v0 = 255, v1 = 0;
+    int affine = v[1].x <= v[0].x || v[2].y <= v[0].y || v[0].x != v[2].x ||
+        v[1].x != v[3].x || v[0].y != v[1].y || v[2].y != v[3].y ||
+        v[0].u != v[2].u || v[1].u != v[3].u || v[0].v != v[1].v || v[2].v != v[3].v ||
+        (v[1].u != v[0].u && abs(v[1].u - v[0].u) != v[1].x - v[0].x) ||
+        (v[2].v != v[0].v && abs(v[2].v - v[0].v) != v[2].y - v[0].y);
+    if (affine) {
+        const RVert tri[2][3] = {{v[0],v[1],v[2]}, {v[1],v[2],v[3]}};
+        for (int t = 0; t < 2; t++) {
+            long long uv[3][2];
+            if (!PC_RasterTriangleUv(tri[t], uv)) continue;
+            for (int i = 0; i < 3; i++) {
+                long long u = uv[i][0], v = uv[i][1];
+                if (u < 0 || v < 0 || u >= 256 * PC_RASTER_UV_ONE || v >= 256 * PC_RASTER_UV_ONE) return;
+                u /= PC_RASTER_UV_ONE; v /= PC_RASTER_UV_ONE;
+                if (u < u0) u0 = u;
+                if (u > u1) u1 = u;
+                if (v < v0) v0 = v;
+                if (v > v1) v1 = v;
+            }
+        }
+    } else {
+        for (int i = 0; i < 4; i++) {
+            if (v[i].u < u0) u0 = v[i].u;
+            if (v[i].u > u1) u1 = v[i].u;
+            if (v[i].v < v0) v0 = v[i].v;
+            if (v[i].v > v1) v1 = v[i].v;
+        }
+    }
+    if (u0 > u1 || v0 > v1) return;
+    unsigned window = ((unsigned)ctx->twMaskX << 24) | ((unsigned)ctx->twMaskY << 16) |
+                      ((unsigned)(ctx->twMaskX & ctx->twOffX) << 8) | (ctx->twMaskY & ctx->twOffY);
+    fprintf(s_hostAtlasTrace, "%c %u %u %u %u %d %d %d %d %d\n",
+            pass, q->tpage & 0x19fu, q->clut, q->r0 | (q->g0 << 8) | (q->b0 << 16),
+            window, semi, u0, v0, u1 - u0 + 1, v1 - v0 + 1);
+}
+
+static void HostWideStart(int scale) {
+    static int traceReady;
+    if (!traceReady) {
+        traceReady = 1;
+        const char *path = getenv("VH_WIDE_VALIDATE_ATLAS");
+        if (path) {
+            s_hostAtlasTrace = fopen(path, "w");
+            if (!s_hostAtlasTrace) { perror(path); abort(); }
+        }
+        s_hostPortraitDir = getenv("VH_WIDE_VALIDATE_PORTRAITS");
+        if (s_hostPortraitDir) {
+            char portraitPath[1024];
+            int n = snprintf(portraitPath, sizeof(portraitPath), "%s/packets.txt", s_hostPortraitDir);
+            if (n < 0 || n >= sizeof(portraitPath)) abort();
+            s_hostPortraitTrace = fopen(portraitPath, "w");
+            if (!s_hostPortraitTrace) { perror(portraitPath); abort(); }
+        }
+    }
+    s_hostPortraitFrame++;
+    s_hostPortraitSample = 0;
+    PcWideFrame frame = PC_WideTakeFrame();
+    const char *wideScale = getenv("VH_WIDE_SCALE");
+    const char *bench = getenv("VH_WIDE_VALIDATE_BENCH");
+    s_hostBaseline = bench && !strcmp(bench, "4:3");
+    s_hostScale = wideScale && !strcmp(wideScale, "1") ? 1 : 2;
+    if (s_hostScope != frame.scope) s_hostPageScope[0] = s_hostPageScope[1] = 0;
+    s_hostScope = frame.scope;
+    s_hostScene = frame.scene;
+    s_hostWideDir = getenv("VH_WIDE_VALIDATE_DIR");
+    s_hostWideActive = frame.scope && s_hostWideDir && scale == 2 &&
+                       !TrcRecording() && !TrcReplaying() &&
+                       s_drawEnv.clip.x == 0 && s_drawEnv.clip.w == 320 && s_drawEnv.clip.h == 240 &&
+                       (s_drawEnv.clip.y == 16 || s_drawEnv.clip.y == 272);
+    s_hostStart = bench && s_hostWideActive && s_hostSamples < 120 ? SDL_GetPerformanceCounter() : 0;
+    if (s_hostBaseline) s_hostWideActive = 0;
+    if (!s_hostWideActive) return;
+    s_hostDrawPage = s_drawEnv.clip.y == 272;
+    s_hostPageScope[s_hostDrawPage] = 0;
+    s_hostAttempts++;
+    if (s_hostAtlasTrace) fputs("F\n", s_hostAtlasTrace);
+    s_hostCheckNative = s_hostAttempts == 121 && getenv("VH_WIDE_VALIDATE_VERIFY_NATIVE");
+    s_hostQuads = s_hostBlendQuads = s_hostFades = s_hostFadeFlags = 0;
+    memset(s_hostWide[s_hostDrawPage], 0, sizeof(s_hostWide[0]));
+}
+
+static RenderCtx HostWideContext(const RenderCtx *native) {
+    RenderCtx wide = *native;
+    int wing = PC_VitaWideWingPixels(s_hostScale);
+    int pad = (wing + s_hostScale - 1) / s_hostScale;
+    wide.ofsX += pad - s_drawEnv.clip.x;
+    wide.ofsY -= s_drawEnv.clip.y;
+    wide.clipX = wide.clipY = 0;
+    wide.clipW = 320 + 2 * pad;
+    wide.clipH = WIDE_HEIGHT / 2;
+    wide.scale = s_hostScale;
+    wide.target = 2;
+    PC_WideValidateTarget(&s_hostWide[s_hostDrawPage][0][0], HOST_WIDE_STRIDE);
+    return wide;
+}
+
+static void HostWideQuad(const RenderCtx *native, const POLY_FT4 *q,
+                         RVert a, RVert b, RVert c, RVert d, int semi) {
+    int left = a.x, right = a.x, top = a.y, bottom = a.y;
+    RVert v[] = {b, c, d};
+    for (int i = 0; i < 3; i++) {
+        if (v[i].x < left) left = v[i].x;
+        if (v[i].x > right) right = v[i].x;
+        if (v[i].y < top) top = v[i].y;
+        if (v[i].y > bottom) bottom = v[i].y;
+    }
+    if (!PC_VitaWideHitsWing(left + native->ofsX - s_drawEnv.clip.x,
+                            top + native->ofsY - s_drawEnv.clip.y,
+                            right + native->ofsX - s_drawEnv.clip.x,
+                            bottom + native->ofsY - s_drawEnv.clip.y)) return;
+    const RVert projected[] = {a,b,c,d};
+    HostAtlasTrace('W', native, q, projected, semi);
+    RenderCtx wide = HostWideContext(native);
+    if (s_hostCheckNative) memcpy(s_hostVramCheck, PC_GpuVram(), sizeof(s_hostVramCheck));
+    FillQuad(&wide, a, b, c, d, q->r0, q->g0, q->b0, 1, q->tpage, q->clut, semi, (q->tpage >> 5) & 3);
+    if (s_hostCheckNative && memcmp(s_hostVramCheck, PC_GpuVram(), sizeof(s_hostVramCheck))) {
+        PC_LOG("[wide-desktop] wing raster modified native VRAM\n");
+        abort();
+    }
+    s_hostQuads++;
+    s_hostBlendQuads += semi != 0;
+}
+
+static void HostWideCapture(void) {
+    if (s_hostStart) {
+        s_hostTimes += SDL_GetPerformanceCounter() - s_hostStart;
+        unsigned short (*native)[VRAM_W] = PC_GpuVram();
+        for (int y = s_drawEnv.clip.y; y < s_drawEnv.clip.y + 240; y += 8)
+            for (int x = 0; x < 320; x += 8)
+                s_hostDigest = (s_hostDigest ^ native[y][x]) * 1099511628211ULL;
+        if (++s_hostSamples == 120)
+            PC_LOG("[wide-desktop-bench] mode=%s frames=%u rasterMsPerFrame=%.3f sampledNative=%016llx\n",
+                   s_hostBaseline ? "4:3" : "wide", s_hostSamples,
+                   1000.0 * s_hostTimes / (s_hostSamples * (double)SDL_GetPerformanceFrequency()),
+                   (unsigned long long)s_hostDigest);
+    }
+    if (!s_hostWideActive) return;
+    if (s_hostCheckNative)
+        PC_LOG("[wide-desktop] native VRAM unchanged after each of %u wing quads\n", s_hostQuads);
+    if (s_hostQuads) {
+        s_hostPageScope[s_hostDrawPage] = s_hostScope;
+        s_hostPageQuads[s_hostDrawPage] = s_hostQuads;
+        s_hostPageBlends[s_hostDrawPage] = s_hostBlendQuads;
+        s_hostPageFades[s_hostDrawPage] = s_hostFades;
+        s_hostPageFadeFlags[s_hostDrawPage] = s_hostFadeFlags;
+        s_hostPageScene[s_hostDrawPage] = s_hostScene;
+    }
+    if (s_dispEnv.disp.x || s_dispEnv.disp.w != 320 || s_dispEnv.disp.h != 240 ||
+        (s_dispEnv.disp.y != 16 && s_dispEnv.disp.y != 272)) return;
+    int page = s_dispEnv.disp.y == 272;
+    if (s_hostPageScope[page] != s_hostScope) return;
+    unsigned frame = ++s_hostFrames;
+    static const char *captured[12];
+    static unsigned sceneFrames[12];
+    const char *scene = s_hostPageScene[page];
+    int slot = 0;
+    while (slot < 12 && captured[slot] && strcmp(captured[slot], scene)) slot++;
+    int firstClass = slot < 12 && !captured[slot];
+    if (firstClass) captured[slot] = scene;
+    int classSample = slot < 12 && ++sceneFrames[slot] == 32;
+    static int blendCapture;
+    static unsigned capturedFadeFlags;
+    unsigned newFadeFlags = s_hostPageFadeFlags[page] & ~capturedFadeFlags;
+    capturedFadeFlags |= newFadeFlags;
+    int firstBlend = !blendCapture && s_hostPageBlends[page] && !s_hostPageFades[page];
+    if (firstBlend) blendCapture = 1;
+    if (!firstClass && !classSample && !firstBlend && !newFadeFlags &&
+        frame != 1 && frame != 8 && frame != 24 && frame != 48 && frame != 72 &&
+        frame != 96 && frame != 144 && frame != 240 && frame != 320)
+        return;
+    int height = 240 * s_hostScale, coreWidth = 320 * s_hostScale;
+    int wing = PC_VitaWideWingPixels(s_hostScale), stride = VRAM_W * s_hostScale;
+    const unsigned short *center = PC_GpuVram()[s_dispEnv.disp.y];
+    if (s_hostScale == 2) {
+        size_t bytes;
+        center = PC_GpuHiresBytes(&bytes);
+        if (!center || bytes < (size_t)(s_dispEnv.disp.y * 2 + height) * stride * sizeof(*center)) return;
+        center += (size_t)s_dispEnv.disp.y * 2 * stride;
+    }
+    for (int wide = 0; wide <= 1; wide++) {
+        int width = coreWidth + (wide ? 2 * wing : 0);
+        char path[1024];
+        int n = snprintf(path, sizeof(path), "%s/frame-%03u-%s.ppm", s_hostWideDir, frame, wide ? "wide" : "native");
+        if (n < 0 || n >= sizeof(path)) return;
+        FILE *f = fopen(path, "wb");
+        if (!f) { perror(path); return; }
+        fprintf(f, "P6\n%d %d\n255\n", width, height);
+        unsigned char row[WIDE_WIDTH * 3];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int cx = x - (wide ? wing : 0);
+                unsigned short pixel = cx >= 0 && cx < coreWidth ? center[(size_t)y * stride + cx] :
+                                       s_hostWide[page][y][x + (s_hostScale == 2)];
+                for (int c = 0; c < 3; c++) {
+                    unsigned value = (pixel >> (5 * c)) & 31;
+                    row[x * 3 + c] = (value << 3) | (value >> 2);
+                }
+            }
+            fwrite(row, 3, width, f);
+        }
+        fclose(f);
+    }
+    PC_LOG("[wide-desktop] OT=%u captures=%u attempts=%u wingQuads=%u translucent=%u fades=%u additiveFlash=%u color=%u class=%s\n",
+           s_drawFrame, frame, s_hostAttempts, s_hostPageQuads[page], s_hostPageBlends[page], s_hostPageFades[page],
+           s_hostPageFadeFlags[page] & 1, s_hostPageFadeFlags[page] >> 1, scene);
 }
 #endif
 
@@ -771,8 +1377,14 @@ void DrawOTag(unsigned int *p) {
     if (s_rtTime < 0) s_rtTime = getenv("VH_RASTER_TIME") ? 1 : 0;
     if (s_rtTime) s_rtStart = clock();
     if (s_primLog < 0) s_primLog = getenv("VH_GPU_PRIM_LOG") ? 1 : 0;
+#ifdef VH_WIDE_VALIDATE
+    HostWideStart(hiScale);
+#endif
 #ifdef VH_VITA_GPU
     PC_VitaGpuFrameStart();
+#ifdef VH_VITA_WIDESCREEN
+    PC_VitaWideFrame(&s_drawEnv.clip);
+#endif
     VitaGpuResult vitaFallback = TryVitaDraw(nextTok);
     if (TrcHardwareReplay() && PC_VitaGpuBenchFailed()) return;
     if (vitaFallback == VITA_GPU_OK) {
@@ -797,6 +1409,9 @@ void DrawOTag(unsigned int *p) {
         return;
     }
     /* Native raster commands may sample the other display buffer. */
+#ifdef VH_VITA_WIDESCREEN
+    PC_VitaWideNativeFallback(&s_drawEnv.clip, vitaFallback);
+#endif
     GPU_ACCESS(NULL, 0);
     GPU_ACCESS(&s_drawEnv.clip, 1);
 #endif
@@ -879,6 +1494,20 @@ void DrawOTag(unsigned int *p) {
                 POLY_F4 *q = (POLY_F4 *)cur;
                 RVert a = { q->x0, q->y0, 0, 0 }, b = { q->x1, q->y1, 0, 0 };
                 RVert c = { q->x2, q->y2, 0, 0 }, d = { q->x3, q->y3, 0, 0 };
+#ifdef VH_WIDE_VALIDATE
+                if (s_hostWideActive && s_otWorld[nextTok] == OT_FADE) {
+                    RenderCtx wide = HostWideContext(&rcn);
+                    FillQuad(&wide, (RVert){-54,a.y,0,0}, (RVert){374,b.y,0,0},
+                            (RVert){-54,c.y,0,0}, (RVert){374,d.y,0,0},
+                            q->r0, q->g0, q->b0, 0, 0, 0, semi, s_drawModeAbr);
+                    s_hostQuads++;
+                    s_hostFades++;
+                    if (semi && s_drawModeAbr == 1 && (q->r0 | q->g0 | q->b0))
+                        s_hostFadeFlags |= 1;
+                    if (q->r0 != q->g0 || q->g0 != q->b0)
+                        s_hostFadeFlags |= 2;
+                }
+#endif
                 PrimLog("F4", 4, q->x0,q->y0, q->x1,q->y1, q->x2,q->y2, q->x3,q->y3,
                         0, 0, semi, s_drawModeAbr, q->r0, q->g0, q->b0);
                 FillQuad(&rcn, a, b, c, d, q->r0, q->g0, q->b0, 0, 0, 0, semi, s_drawModeAbr);
@@ -889,6 +1518,32 @@ void DrawOTag(unsigned int *p) {
                 POLY_FT4 *q = (POLY_FT4 *)cur;
                 RVert a = { q->x0, q->y0, q->u0, q->v0 }, b = { q->x1, q->y1, q->u1, q->v1 };
                 RVert c = { q->x2, q->y2, q->u2, q->v2 }, d = { q->x3, q->y3, q->u3, q->v3 };
+#ifdef VH_WIDE_VALIDATE
+                if (s_otWorld[nextTok] == OT_PORTRAIT)
+                    HostPortraitPacket(&rcn, q, (const RVert[]){a,b,c,d}, semi);
+                if (s_hostWideActive && s_hostAtlasTrace &&
+                    ((a.x >= 0 || b.x >= 0 || c.x >= 0 || d.x >= 0) &&
+                     (a.x < 320 || b.x < 320 || c.x < 320 || d.x < 320) &&
+                     (a.y >= 0 || b.y >= 0 || c.y >= 0 || d.y >= 0) &&
+                     (a.y < 240 || b.y < 240 || c.y < 240 || d.y < 240))) {
+                    const RVert projected[] = {a,b,c,d};
+                    HostAtlasTrace('N', &rcn, q, projected, semi);
+                }
+                if (s_hostWideActive && s_otWorld[nextTok] && s_otWorld[nextTok] != OT_PORTRAIT) {
+                    HostWideQuad(&rcn, q, a, b, c, d, semi);
+                    if (s_otWorld[nextTok] == OT_PANORAMA && PC_VitaWidePanoramaFirst(a.x)) {
+                        static int loggedPanorama;
+                        if (!loggedPanorama) {
+                            PC_LOG("[wide-desktop] panorama page=0x%x clut=0x%x uv=%u,%u..%u,%u\n",
+                                   q->tpage, q->clut, q->u0, q->v0, q->u3, q->v3);
+                            loggedPanorama = 1;
+                        }
+                        a.x -= 128; b.x -= 128; c.x -= 128; d.x -= 128;
+                        HostWideQuad(&rcn, q, a, b, c, d, semi);
+                        a.x += 128; b.x += 128; c.x += 128; d.x += 128;
+                    }
+                }
+#endif
                 PrimLog("FT4", 4, q->x0,q->y0, q->x1,q->y1, q->x2,q->y2, q->x3,q->y3,
                         q->tpage, q->clut, semi, (q->tpage>>5)&3, q->r0, q->g0, q->b0);
                 FillQuad(&rcn, a, b, c, d, q->r0, q->g0, q->b0, 1, q->tpage, q->clut, semi, (q->tpage >> 5) & 3);
@@ -968,6 +1623,10 @@ void DrawOTag(unsigned int *p) {
      * across per-band worker threads. */
     if (HiresActive())
         HiresRasterizeThreaded(s_drawEnv.clip.y, s_drawEnv.clip.h);
+#ifdef VH_WIDE_VALIDATE
+    HostPortraitCapture();
+    HostWideCapture();
+#endif
 
     /* Present now, after this frame's rasterization, using the DISPENV the most recent PutDispEnv
      * recorded: every call site pairs PutDispEnv with an immediate DrawOTag. See

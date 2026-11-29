@@ -10,7 +10,16 @@ enum {
     OVL_BTN_CIRCLE, OVL_BTN_CROSS, OVL_BTN_SQUARE, OVL_BTN_TRIANGLE, OVL_BTN_START
 };
 /* Current screen. */
-enum { OVL_SCREEN_MAIN, OVL_SCREEN_SAVES, OVL_SCREEN_CONFIRM, OVL_SCREEN_DETAIL };
+enum { OVL_SCREEN_MAIN, OVL_SCREEN_SAVES, OVL_SCREEN_CONFIRM, OVL_SCREEN_DETAIL, OVL_SCREEN_SETTINGS };
+#ifdef VH_VITA_RELEASE
+int PC_ReleaseMenuCount(void);
+int PC_ReleaseMenuSelected(void);
+const char *PC_ReleaseMenuTitle(void);
+const char *PC_ReleaseMenuRow(int row, const char **value);
+const char *PC_ReleaseMenuHelp(void);
+const char *PC_ReleaseMenuStatus(void);
+const char *PC_ReleaseMenuClockLine(void);
+#endif
 
 int  PC_OverlayIsOpen(void);
 void PC_OverlayToggle(void);        /* chord: open <-> close (always reopens on the MAIN screen) */

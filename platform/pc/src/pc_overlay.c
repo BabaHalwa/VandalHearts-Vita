@@ -3,6 +3,7 @@
  * (a face-button close would leak the held press). See docs/gameplay-additions.md, "Overlay internals". */
 #include "pc_overlay.h"
 #include "pc_profile.h"
+#include "pc_vita_wide.h"
 #include "pc_platform.h"   /* PC_SaveIniConfig, PC_GpuSetScale/SetFullscreen, g_vhScale/g_vhFullscreen */
 #include "pc_saves.h"      /* archive list + backup/restore/delete */
 #include "pc_balance.h"    /* gTacticalMode, PC_SyncBalance, PC_AtTitleMenu */
@@ -18,12 +19,26 @@
 #include <stdio.h>         /* snprintf */
 #include <string.h>        /* strncpy */
 
-#ifdef VH_VITA_FAST_GAMEPLAY
+#ifdef VH_VITA_RELEASE
+#include "pc_release_settings.h"
+#endif
+
+#if defined(VH_VITA_FAST_GAMEPLAY) && !defined(VH_VITA_RELEASE)
 #include "pc_vita_gpu.h"
 static const char *const s_gxmScheduleText[] = {"A", "C"};
 static void apply_gxmSchedule(int mode) {
     PC_SaveIniConfig("video", "VH_GXM_SCHEDULE", s_gxmScheduleText[mode]);
 }
+#ifdef VH_VITA_HIRES_FAST
+static const char *const s_gxmResolutionText[] = {"", "320X240", "640X480"};
+#endif
+#ifdef VH_VITA_WIDESCREEN
+static const char *const s_wideChoices[] = {"4:3", "16:9"};
+static void apply_wide(int mode) {
+    g_vitaWideSetting = mode;
+    PC_SaveIniConfig("video", "VH_ASPECT", s_wideChoices[mode]);
+}
+#endif
 #endif
 
 /* Live settings the overlay reads/writes. Camera invert (libetc.c) is read every frame by the pad
@@ -36,9 +51,11 @@ extern int PC_HdPackAvailable(void);   /* libgpu.c: 1 if a valid HD pack is inst
 extern const char *PC_HdPackStatusShort(void);   /* why the pack is unusable, for the value column */
 
 /* CHOICE value labels for BUTTON LABELS, indexed by g_btnLabels. */
+#ifndef VH_VITA_RELEASE
 static const char *const s_btnLabelText[] = { "PLAYSTATION", "XBOX" };
 #ifdef VH_FRAME_PROFILE
 static const char *const s_profileText[] = { "OFF", "FRAME", "DETAIL" };
+#endif
 #endif
 /* INTERNAL RES labels, indexed by value (1..4). Index 0 unused (minv is 1). X1 reads as OFF. */
 #ifndef __vita__
@@ -281,6 +298,7 @@ static Item s_items[] = {
     { "FULLSCREEN",      OVL_TOGGLE, &g_vhFullscreen, "video",  "VH_FULLSCREEN",
       "OFF", "ON",            0, 0, 0, NULL, PC_GpuSetFullscreen, NULL,           dis_whenWindowed, NULL },
 #endif
+#ifndef VH_VITA_RELEASE
     { "CAMERA X-AXIS",   OVL_TOGGLE, &g_camInvertX,   "camera", "VH_CAM_INVERT_X",
       "NORMAL", "INVERTED",   0, 0, 0, NULL, NULL,                NULL,           NULL, NULL },
     { "CAMERA Y-AXIS",   OVL_TOGGLE, &g_camInvertY,   "camera", "VH_CAM_INVERT_Y",
@@ -290,10 +308,19 @@ static Item s_items[] = {
 #ifdef VH_VITA_FAST_GAMEPLAY
     { "GXM SCHEDULE",    OVL_CHOICE, &g_vitaGpuSchedule, NULL, NULL,
       NULL, NULL,             0, 1, 1, NULL, apply_gxmSchedule, NULL,    NULL, NULL, s_gxmScheduleText },
+#ifdef VH_VITA_HIRES_FAST
+    { "INTERNAL RES *",   OVL_CHOICE, &g_vitaGxmScale, "video", "VH_GXM_SCALE",
+      NULL, NULL,             1, 2, 1, NULL, NULL, NULL, NULL, NULL, s_gxmResolutionText },
+#endif
+#ifdef VH_VITA_WIDESCREEN
+    { "ASPECT RATIO *",   OVL_CHOICE, &g_vitaWideSetting, NULL, NULL,
+      NULL, NULL,             0, 1, 1, NULL, apply_wide, NULL, NULL, NULL, s_wideChoices },
+#endif
 #endif
 #ifdef VH_FRAME_PROFILE
     { "FRAME PROFILE",   OVL_CHOICE, &g_pcProfileSetting, "debug", "VH_PROFILE",
       NULL, NULL,             0, 2, 1, NULL, NULL,                NULL,           NULL, NULL, s_profileText },
+#endif
 #endif
     /* Which disc the unified binary boots. Persists VH_REGION (its own apply -- iniKey NULL
      * skips the numeric persist); ' *' = applies on next launch. Greyed+locked with one disc. */
@@ -332,6 +359,142 @@ static int  s_confSel  = 0;                 /* CONFIRM: option cursor */
 static PC_SaveCard s_detail;                /* DETAIL: the inspected archive's 3 slots */
 static char s_detailLabel[24];              /* DETAIL: the inspected archive's label */
 
+#ifdef VH_VITA_RELEASE
+static const char *const groups[] = {"Graphics","Performance","Movies","Advanced",
+                                     "Diagnostics","Controls","Game and saves","Reset settings"};
+static int group = -1, selected, category, edit = -1, reset;
+static char message[52], movies[24];
+
+static void MovieStatus(void) {
+    static const unsigned lbas[] = {0x1fded,0x20385,0x21618,0x27a08,0x2919f,0x2e115,0x30604,0x32773,
+        0x34172,0x3488f,0x34fac,0x356c9,0x35de6,0x36503,0x36c20,0x3a68c};
+    char dir[512], path[560];
+    unsigned found = 0, i;
+    if (PC_GetDeployDir(dir, sizeof(dir))) {
+        for (i = 0; i < sizeof(lbas)/sizeof(*lbas); ++i) {
+            snprintf(path, sizeof(path), "%s/movies/%x.mp4", dir, lbas[i]);
+            FILE *file = fopen(path, "rb");
+            if (!file) continue;
+            char header[12];
+            found += fread(header, 1, sizeof(header), file) == sizeof(header) &&
+                     !memcmp(header + 4, "ftyp", 4);
+            fclose(file);
+        }
+    }
+    snprintf(movies, sizeof(movies), "%u / 16 found", found);
+}
+
+static int SettingAt(int row) {
+    int i;
+    for (i = 0; i < PC_ReleaseSettingCount(); ++i)
+        if (pcReleaseSettings[i].group == group && row-- == 0) return i;
+    return -1;
+}
+
+int PC_ReleaseMenuCount(void) {
+    if (group < 0) return sizeof(groups)/sizeof(*groups);
+    int n = 0;
+    while (SettingAt(n) >= 0) n++;
+    return n + (group == VH_MOVIES ? 2 : 0);
+}
+
+int PC_ReleaseMenuSelected(void) { return selected; }
+const char *PC_ReleaseMenuTitle(void) { return group < 0 ? "Settings" : groups[group]; }
+const char *PC_ReleaseMenuClockLine(void) {
+    return group == VH_PERFORMANCE ? PC_ReleasePowerLine() : "";
+}
+const char *PC_ReleaseMenuStatus(void) {
+    if (reset) return "Reset all settings?  Circle: reset  Cross: cancel";
+    return message;
+}
+
+const char *PC_ReleaseMenuHelp(void) {
+    if (group < 0) return "Choose a category. Settings automatically save when confirmed.";
+    int i = SettingAt(selected);
+    if (i >= 0) return pcReleaseSettings[i].help;
+    return selected == 1 ? "Counts MP4s with valid headers. Decoder checks follow at playback." :
+                           "MDEC remains available when an MP4 is missing or cannot play.";
+}
+
+const char *PC_ReleaseMenuRow(int row, const char **value) {
+    static char text[32];
+    *value = NULL;
+    if (group < 0) return groups[row];
+    int i = SettingAt(row);
+    if (i < 0) {
+        *value = row == 1 ? movies : "Automatic";
+        return row == 1 ? "Converted movies" : "MDEC fallback";
+    }
+    const PcReleaseSetting *s = &pcReleaseSettings[i];
+    int option = row == selected && edit >= 0 ? edit : PC_ReleaseSettingValue(i);
+    const char *choice = PC_ReleaseSettingText(i, option);
+    if (!strcmp(s->key, "VH_POWER_PROFILE")) {
+        static const char *const profiles[] = {"System-managed", "Battery Saver", "Performance", "Maximum"};
+        choice = profiles[option];
+    }
+    else if (!strcmp(s->key, "VH_VITA_H264")) choice = option ? "Hardware H.264" : "Original MDEC";
+    else if (!strcmp(s->key, "VH_THREADS")) choice = option == 0 ? "Single core" : option == 1 ? "Standard" : "Fourth core";
+    else if (!strcmp(s->key, "VH_GXM_SCALE")) choice = option ? "640x480 HD" : "320x240 original";
+    else if (!strcmp(s->key, "VH_WIDE_SCALE")) choice = option ? "854x480 HD" : "426x240 native";
+    else if (!strcmp(s->key, "VH_PROFILE")) choice = option == 0 ? "Off" : option == 1 ? "Frame" : "Detail";
+    else if (!strcmp(s->key, "VH_BUTTON_LABELS")) choice = option ? "Xbox" : "PlayStation";
+    else if (s->choices && !strcmp(s->choices,"0|1")) choice = option ? "On" : "Off";
+    snprintf(text, sizeof(text), "%s%s", choice, PC_ReleaseSettingPending(i) ? " *" : "");
+    *value = text;
+    return s->label;
+}
+
+static void SettingsInput(int b) {
+    if (reset) {
+        if (b == OVL_BTN_CIRCLE)
+            snprintf(message, sizeof(message), "%s", PC_ReleaseSettingsReset() ? "Defaults saved." : "Could not save defaults.");
+        if (b == OVL_BTN_CIRCLE || b == OVL_BTN_CROSS) reset = 0;
+        return;
+    }
+    int i = SettingAt(selected);
+    if (b == OVL_BTN_CROSS) {
+        message[0] = '\0';
+        if (edit >= 0) edit = -1;
+        else if (group >= 0) { group = -1; selected = category; }
+        else s_open = 0;
+    } else if (b == OVL_BTN_UP || b == OVL_BTN_DOWN) {
+        edit = -1;
+        message[0] = '\0';
+        int n = PC_ReleaseMenuCount();
+        selected = (selected + n + (b == OVL_BTN_UP ? -1 : 1)) % n;
+    } else if ((b == OVL_BTN_LEFT || b == OVL_BTN_RIGHT) && i >= 0) {
+        const PcReleaseSetting *s = &pcReleaseSettings[i];
+        if (s->maximum == 0) return;
+        int lo = s->choices ? 0 : 1, hi = s->maximum;
+        int step = s->choices ? 1 : 16;
+        if (edit < 0) edit = PC_ReleaseSettingValue(i);
+        edit += b == OVL_BTN_LEFT ? -step : step;
+        if (s->choices) { if (edit < lo) edit = hi; if (edit > hi) edit = lo; }
+        else { if (edit < lo) edit = lo; if (edit > hi) edit = hi; }
+        snprintf(message, sizeof(message), "Circle: save   Cross: cancel change");
+    } else if (b == OVL_BTN_CIRCLE) {
+        if (group < 0) {
+            if (selected == VH_SETTING_GROUPS) s_screen = OVL_SCREEN_MAIN;
+            else if (selected > VH_SETTING_GROUPS) reset = 1;
+            else {
+                category = group = selected;
+                selected = 0;
+                if (group == VH_MOVIES) MovieStatus();
+                if (group == VH_PERFORMANCE) PC_ReleasePowerRead();
+            }
+        } else if (i >= 0) {
+            if (edit < 0) {
+                SettingsInput(OVL_BTN_RIGHT);
+                return;
+            }
+            if (!PC_ReleaseSettingWrite(i, edit)) snprintf(message, sizeof(message), "Could not save settings.");
+            else snprintf(message, sizeof(message), "%s", PC_ReleaseSettingPending(i) ? "Saved. Restart required." : "Saved.");
+            edit = -1;
+        }
+    }
+}
+#endif
+
 static void loadArchives(void) {
     PC_SaveArchive *fresh = NULL;
     int count = PC_SaveArchiveListAlloc(&fresh);
@@ -356,6 +519,12 @@ static void overlayOpen(void) {
     int i;
     s_open = 1;
     s_screen = OVL_SCREEN_MAIN;
+#ifdef VH_VITA_RELEASE
+    s_screen = OVL_SCREEN_SETTINGS;
+    group = edit = -1;
+    selected = reset = 0;
+    message[0] = '\0';
+#endif
     s_sel = 0;                                   /* always reopen at the top */
     langScan();                                  /* refresh the LANGUAGE picklist (cheap dir scan) */
     discScan();                                  /* refresh the DISC picklist (launcher env, cheap) */
@@ -619,6 +788,16 @@ static void confirmInput(int b) {
 
 void PC_OverlayInput(int b) {
     if (!s_open) return;
+#ifdef VH_VITA_RELEASE
+    if (s_screen == OVL_SCREEN_SETTINGS) {
+        SettingsInput(b);
+        return;
+    }
+    if (s_screen == OVL_SCREEN_MAIN && b == OVL_BTN_CROSS) {
+        s_screen = OVL_SCREEN_SETTINGS;
+        return;
+    }
+#endif
     if (s_screen == OVL_SCREEN_MAIN) {
         switch (b) {
         case OVL_BTN_UP:     mainMove(-1); break;

@@ -1,13 +1,25 @@
 [
   {
+    "path": "include/graphics.h",
+    "upstream_sha256": "b4213f4078f8e9b21f68993521076db6c37a8c0b4d092a53bf990b299b20cdc3",
+    "vita_sha256": "60a917a20ba57b9d3588aca718f92324f900edf9e12beca16a6a0dd0a6ce381d",
+    "edits": [
+      [
+        743,
+        743,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\nvoid AddObjPrim_GuiPortrait(u32 *ot, struct Object *obj);\n#endif\n"
+      ]
+    ]
+  },
+  {
     "path": "src/core/engine.c",
     "upstream_sha256": "6c2617bd14c7ed5804e043ef85b386b23f3496cee8696d9b4ac9994c42096530",
-    "vita_sha256": "0733cada87b67972dc88511afcb3f378db0fff9d499e88bcbc59b8a61aa48c8a",
+    "vita_sha256": "641654fa90bb330e292f88834cf814a566473a65ab282d0aebc7f3738ba53cca",
     "edits": [
       [
         12,
         12,
-        "#ifdef PC_PORT\n#include \"pc_profile.h\"\n#endif\n"
+        "#ifdef PC_PORT\n#include \"pc_profile.h\"\n#endif\n#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n#include \"pc_vita_wide.h\"\n#include \"pc_vita_log.h\"\n#include <stdlib.h>\n#include <string.h>\n\nstatic PcWideFrame s_wideFrame;\n\nPcWideFrame PC_WideTakeFrame(void) {\n   PcWideFrame frame = s_wideFrame;\n   s_wideFrame = (PcWideFrame){.reason = \"draw outside the field engine\"};\n   if (!frame.scope && !frame.reason) frame.reason = \"draw outside the field engine\";\n   return frame;\n}\n\nenum { WIDE_AUTO, WIDE_PLAYER, WIDE_FORCE };\n\nstatic int WidePolicy(void) {\n   static int mode = -1;\n   if (mode < 0) {\n      const char *policy = getenv(\"VH_WIDE_POLICY\");\n      mode = policy && !strcmp(policy, \"force\") ? WIDE_FORCE :\n             policy && !strcmp(policy, \"player\") ? WIDE_PLAYER : WIDE_AUTO;\n   }\n   return mode;\n}\n\nconst char *PC_WidePolicyName(void) {\n   static const char *const names[] = {\"auto\", \"player\", \"force\"};\n   return names[WidePolicy()];\n}\n\nint PC_WideEffectsEnabled(void) {\n   static int enabled = -1;\n   if (enabled < 0) {\n      const char *setting = getenv(\"VH_WIDE_EFFECTS\");\n      enabled = !setting || strcmp(setting, \"0\");\n   }\n   return enabled;\n}\n\nstatic void ArmWideField(int drewField, int drewOverhead) {\n   static int requested = -1;\n   static unsigned lastFlags = ~0u, lastScope, records;\n   static int lastPrimary = -1, lastSecondary = -1;\n   static int lastOptions = -1, lastActions = -1;\n   if (requested < 0) {\n      const char *aspect = getenv(\"VH_ASPECT\");\n      requested = aspect && !strcmp(aspect, \"16:9\");\n   }\n   if (!requested) return;\n\n   extern int PC_InActiveBattle(void);\n   int battle = PC_InActiveBattle();\n   int scripted = gState.primary == STATE_4 || gState.primary == STATE_16 ||\n                  gState.primary == STATE_17 || gState.primary == STATE_25;\n   int options = -1, actions = -1, dialogue = 0, fullscreenImage = 0, panorama = 0, fade = 0, i;\n   int overhead = drewOverhead || gOverheadMapState != 0, policy = WidePolicy();\n   if (drewField) {\n      for (i = 0; i < OBJ_DATA_CT; i++) {\n         const Object *obj = &gObjectArray[i];\n         if (obj->functionIndex == OBJF_BATTLE_OPTIONS) options = obj->state;\n         if (obj->functionIndex == OBJF_BATTLE_ACTIONS) actions = obj->state;\n         if (obj->functionIndex == OBJF_MSGBOX_TEXT) dialogue = 1;\n         if (obj->functionIndex == OBJF_FULLSCREEN_IMAGE) fullscreenImage = 1;\n         if (obj->functionIndex == OBJF_PANORAMA) panorama = 1;\n         if (obj->functionIndex == OBJF_SCREEN_EFFECT && obj->state >= 2 && obj->state <= 7)\n            fade = 1;\n         if (obj->functionIndex == OBJF_FADE && (obj->state == 1 || obj->state == 2))\n            fade = 1;\n      }\n   } else if (gState.primary != STATE_MOVIE) {\n      fullscreenImage = Obj_FindByFunction(OBJF_FULLSCREEN_IMAGE) != NULL;\n   }\n   int controller = options >= 0 || actions >= 0;\n   int oldEligible = battle && gState.secondary == 3 && !gState.inEvent &&\n                     !gState.fieldRenderingDisabled && !gState.msgBoxPagePaused && !overhead &&\n                     !gIsEnemyTurn && !gPlayerControlSuppressed && !gMapCursorSuppressed;\n   const char *reason = NULL;\n   const char *scene = fade ? \"field fade or color effect\" :\n        scripted ? (dialogue ? \"scripted field dialogue\" : \"scripted field scene\") :\n        battle ? (dialogue ? \"battle dialogue\" : gIsEnemyTurn ? \"enemy battle turn\" :\n                  gState.inEvent || gPlayerControlSuppressed ||\n                  (gClearSavedPadState && actions < 0 && options == 0) ?\n                  \"battle camera or scripted turn\" : \"player battle\") : \"other engine scene\";\n   if (gState.primary == STATE_MOVIE) reason = \"FMV uses its original aspect\";\n   else if (gState.primary == STATE_TITLE_SCREEN || gState.primary == STATE_TITLE_LOAD_SCREEN ||\n            gState.primary == STATE_27) reason = \"title or attract screen\";\n   else if (gState.primary == STATE_6 || gState.primary == STATE_28) reason = \"2D world map\";\n   else if (overhead) reason = \"overhead map\";\n   else if (fullscreenImage) reason = \"pre-rendered full-screen image\";\n   else if (!drewField || gState.fieldRenderingDisabled) reason = \"no rendered 3D field\";\n   else if (fade && !PC_WideEffectsEnabled()) reason = \"full-screen effects disabled\";\n   else if (!panorama) reason = \"field setup has no panorama\";\n   else if (policy == WIDE_AUTO && !battle && !scripted) reason = \"unclassified field renderer\";\n   else if (policy == WIDE_PLAYER) {\n      if (gState.inEvent) reason = \"scripted field event\";\n      else if (dialogue) reason = \"live dialogue text\";\n      else if (!battle) reason = \"outside battle dispatch\";\n      else if (gIsEnemyTurn) reason = \"enemy turn\";\n      else if (!controller) reason = \"no battle input controller\";\n      else if (gPlayerControlSuppressed && actions < 0 && options == 0)\n         reason = \"battle manager holds player control\";\n   }\n   unsigned scope = reason ? 0 : 1u + ((unsigned)gState.primary << 16) +\n                    ((unsigned)(scripted ? gState.scene : 0) << 8) + gState.mapNum;\n   s_wideFrame = (PcWideFrame){scope, reason, scene};\n   unsigned flags = (unsigned)drewField | (!!gState.fieldRenderingDisabled << 1) |\n                    (overhead << 2) | (battle << 3) | (!!gState.inEvent << 4) |\n                    (dialogue << 5) | (!!gState.msgBoxPagePaused << 6) |\n                    (!!gIsEnemyTurn << 7) | (!!gPlayerControlSuppressed << 8) |\n                    (!!gMapCursorSuppressed << 9) | (!!gClearSavedPadState << 10) |\n                    (controller << 11) | (fullscreenImage << 12) | (panorama << 13) | (fade << 14);\n   records++;\n   if (flags != lastFlags || scope != lastScope || gState.primary != lastPrimary ||\n       gState.secondary != lastSecondary || options != lastOptions || actions != lastActions ||\n       (records % 120 == 0 && scope)) {\n      PC_LOG(\"[wide-policy] policy=%s class=%s state=%d/%d map=%u scene=%u field=%d fieldOff=%u overhead=%d image=%d panorama=%d fade=%d\"\n             \" battle=%d event=%u dialogue=%d pagePaused=%u enemy=%u playerOff=%u cursorOff=%u\"\n             \" savedPadOff=%u signal1=%d options=%d actions=%d oldEligible=%d eligible=%d yaw=%d cursor=%d,%d reason=%s\\n\",\n             PC_WidePolicyName(), scene, gState.primary, gState.secondary, gState.mapNum, gState.scene,\n             drewField, gState.fieldRenderingDisabled, overhead, fullscreenImage, panorama, fade,\n             battle, gState.inEvent, dialogue,\n             gState.msgBoxPagePaused, gIsEnemyTurn, gPlayerControlSuppressed, gMapCursorSuppressed,\n             gClearSavedPadState, gSignal1, options, actions, oldEligible, !!scope, GetCamRotY(),\n             gMapCursorX, gMapCursorZ, reason ? reason : scene);\n      lastFlags = flags;\n      lastScope = scope;\n      lastPrimary = gState.primary;\n      lastSecondary = gState.secondary;\n      lastOptions = options;\n      lastActions = actions;\n   }\n}\n#endif\n"
       ],
       [
         25,
@@ -20,9 +32,19 @@
         "#ifdef PC_PORT\n   PC_PROFILE_END(PCP_AUDIO, audioStart);\n#endif\n#ifdef VH_VITA_DIAGNOSTICS\n   PcProfileTime logicStart = PC_PROFILE_START();\n#endif\n"
       ],
       [
+        62,
+        62,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n   int drewField = !gState.fieldRenderingDisabled;\n   int drewOverhead = drewField && gOverheadMapState != 0;\n#endif\n"
+      ],
+      [
         70,
         70,
-        "#ifdef VH_VITA_DIAGNOSTICS\n   PC_PROFILE_END(PCP_LOGIC, logicStart);\n#endif\n"
+        "#ifdef VH_VITA_DIAGNOSTICS\n   PC_PROFILE_END(PCP_LOGIC, logicStart);\n#endif\n#ifdef VH_MULTICORE_V2\n   {\n      extern void PC_VitaPrepareOT(const unsigned int *, const DRAWENV *);\n      PC_VitaPrepareOT(gGraphicsPtr->ot, &gGraphicsPtr->drawEnv);\n   }\n#endif\n"
+      ],
+      [
+        78,
+        78,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n   ArmWideField(drewField, drewOverhead);\n#endif\n"
       ],
       [
         551,
@@ -34,12 +56,12 @@
   {
     "path": "src/core/graphics.c",
     "upstream_sha256": "ceeeb53c0f2c9ca1ba529d06c8e970fd602a662f2de24329bcf814566972cc76",
-    "vita_sha256": "27a9c217ad8c6a13f75effe164b10a9f16302b8f10bbb04ed4115b9c1d16f351",
+    "vita_sha256": "aa06c982a43a6b479f2ba9e4feee299d3db3aebb2060f61a23fc7e4c27039dac",
     "edits": [
       [
         1,
         1,
-        "#ifdef VH_VITA_DIAGNOSTICS\n#include \"pc_profile.h\"\n#endif\n"
+        "#ifdef VH_VITA_DIAGNOSTICS\n#include \"pc_profile.h\"\n#endif\n#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n#include \"pc_vita_wide.h\"\n#endif\n"
       ],
       [
         926,
@@ -50,18 +72,43 @@
         1159,
         1159,
         "#ifdef VH_VITA_DIAGNOSTICS\n   PC_PROFILE_END(PCP_MASK_EFFECT, maskStart);\n#endif\n"
+      ],
+      [
+        1429,
+        1429,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n            PC_VitaWideAddWorldPrim(ot + OT_SIZE - otz, poly);\n#else\n"
+      ],
+      [
+        1430,
+        1430,
+        "#endif\n"
+      ],
+      [
+        1539,
+        1539,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n         PC_VitaWideAddWorldPrim(ot + OT_SIZE - otz, poly);\n#else\n"
+      ],
+      [
+        1540,
+        1540,
+        "#endif\n"
       ]
     ]
   },
   {
     "path": "src/core/main.c",
     "upstream_sha256": "b5d6082ad0f9cb1f6e4a8cc36daabed8e94204745646c4e02aad0a6492f1beb3",
-    "vita_sha256": "d9dc0e5e90455c8b700929be4e45a796488fae1f7c3f930037515a6d6b899f34",
+    "vita_sha256": "1b25547b0e33e5c9fe0264c6e3d4d1fd6237d17ae8db242441d8fe09eecacca3",
     "edits": [
       [
         1,
         1,
-        "#ifdef PC_PORT\n#include \"pc_profile.h\"\n#endif\n"
+        "#ifdef PC_PORT\n#include \"pc_profile.h\"\n#ifdef VH_VITA_RELEASE\n#include \"pc_release_settings.h\"\n#endif\n#endif\n"
+      ],
+      [
+        48,
+        48,
+        "#ifdef VH_VITA_RELEASE\n      if (PC_ReleaseOptionsTick(gState.primary == STATE_MOVIE)) continue;\n#endif\n"
       ],
       [
         49,
@@ -81,9 +128,4219 @@
     ]
   },
   {
+    "path": "src/core/object.c",
+    "upstream_sha256": "e0f6b95364da0d40a56470aaf8a4cde813e16d2ee070c457288596683017f9af",
+    "vita_sha256": "0b9a0f3fb774e7125799fac626d237addce33f2ce345a380c77b59d87966f50e",
+    "edits": [
+      [
+        13,
+        13,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n#include \"pc_vita_wide.h\"\n#define AddWorldPrim PC_VitaWideAddWorldPrim\n#else\n#define AddWorldPrim AddPrim\n#endif\n"
+      ],
+      [
+        444,
+        445,
+        "         AddWorldPrim(&ot[otIdx], poly);\n"
+      ],
+      [
+        506,
+        507,
+        "         AddWorldPrim(&ot[otIdx], poly);\n"
+      ],
+      [
+        567,
+        568,
+        "         AddWorldPrim(&ot[otIdx], poly);\n"
+      ],
+      [
+        635,
+        636,
+        "         AddWorldPrim(&ot[otIdx], poly);\n"
+      ],
+      [
+        707,
+        708,
+        "         AddWorldPrim(&ot[otIdx], poly);\n"
+      ],
+      [
+        788,
+        789,
+        "         AddWorldPrim(&ot[otIdx], poly);\n"
+      ],
+      [
+        1104,
+        1105,
+        "         AddWorldPrim(&ot[otIdx], poly);\n"
+      ],
+      [
+        1112,
+        1112,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\nstatic void AddGuiPrim(u32 *ot, Object *obj, int portrait) {\n#else\n"
+      ],
+      [
+        1113,
+        1113,
+        "#endif\n"
+      ],
+      [
+        1159,
+        1159,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n      if (portrait)\n         PC_VitaAddPortraitPrim(&ot[otIdx], poly);\n      else\n#endif\n"
+      ],
+      [
+        1163,
+        1163,
+        "\n#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\nvoid AddObjPrim_Gui(u32 *ot, Object *obj) {\n   AddGuiPrim(ot, obj, 0);\n}\n\nvoid AddObjPrim_GuiPortrait(u32 *ot, Object *obj) {\n   AddGuiPrim(ot, obj, 1);\n}\n#endif\n"
+      ],
+      [
+        1258,
+        1258,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n   PC_VitaWideAddPanoramaPrim(&ot[0], poly);\n#else\n"
+      ],
+      [
+        1259,
+        1259,
+        "#endif\n"
+      ]
+    ]
+  },
+  {
+    "path": "src/core/screen_effects.c",
+    "upstream_sha256": "befe7039f43d1dfb6c6834a8930ce37569544dd8dcfaba6fc5a150303eb77846",
+    "vita_sha256": "17c1928d55ab5beb5570b8641827193fda08ed35e14a66457216ef6310e3e139",
+    "edits": [
+      [
+        4,
+        4,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n#include \"pc_vita_wide.h\"\n#define AddFadePrim PC_VitaWideAddFadePrim\n#define AddEventFadePrim PC_VitaWideAddFadePrim\n#else\n#define AddFadePrim addPrim\n#define AddEventFadePrim AddPrim\n#endif\n"
+      ],
+      [
+        160,
+        161,
+        "      AddFadePrim(&gGraphicsPtr->ot[otOfs], pPoly);\n"
+      ],
+      [
+        194,
+        195,
+        "      AddFadePrim(&gGraphicsPtr->ot[otOfs], pPoly);\n"
+      ],
+      [
+        310,
+        311,
+        "      AddEventFadePrim(&gGraphicsPtr->ot[otOfs], pPoly);\n"
+      ]
+    ]
+  },
+  {
+    "path": "src/units/roster.c",
+    "upstream_sha256": "e1cb8280b2768bddfa4622726f8e06a4c4a70098c0a6f2549650541477df61ff",
+    "vita_sha256": "399b94eb0bfbe4a4e35134a75e78791819cbeb3c7fae77e1060e55e507ae6227",
+    "edits": [
+      [
+        796,
+        796,
+        "#if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)\n   AddObjPrim_GuiPortrait(gGraphicsPtr->ot, faceSprite);\n   AddObjPrim_GuiPortrait(gGraphicsPtr->ot, speakSprite);\n   AddObjPrim_GuiPortrait(gGraphicsPtr->ot, blinkSprite);\n#else\n"
+      ],
+      [
+        799,
+        799,
+        "#endif\n"
+      ]
+    ]
+  },
+  {
+    "path": "src/battle/evaluators.c",
+    "upstream_sha256": "209c64a67fa32a07f4cc1517aa503570362257db90f3c234970d9a84fe459fd8",
+    "vita_sha256": "5da39c93f7a1448c274e312e4c54ddf671a6d9186d891f53a2613ecdbe562a54",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          195
+        ]
+      ],
+      [
+        23,
+        23,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gBattleSceneId[50];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gBattleSceneId, 0x800f5274, 50);\n",
+          193
+        ]
+      ],
+      [
+        26,
+        26,
+        [
+          195
+        ]
+      ],
+      [
+        27,
+        27,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gBattleEvaluator[BATTLE_CT];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gBattleEvaluator, 0x800f52a8, 88);\n",
+          193
+        ]
+      ],
+      [
+        43,
+        43,
+        [
+          195
+        ]
+      ],
+      [
+        44,
+        44,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "BVectorZXY gMapCursorStartingPos[BATTLE_CT];\n",
+          193
+        ]
+      ],
+      [
+        52,
+        52,
+        [
+          195
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/battle/field.c",
+    "upstream_sha256": "f1f11d2f34e4d70b4adb5f8b0587f47cdba3be4bb0570c70034780ddd2fd5beb",
+    "vita_sha256": "23e9c7085232016e92a0ff140a95fccacd4c2af34dec20dc1d8935b7460dc500",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          3949
+        ]
+      ],
+      [
+        34,
+        34,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "HiddenItem gMapHiddenItems[BATTLE_CT][2];\n",
+          3943
+        ]
+      ],
+      [
+        79,
+        79,
+        [
+          3949
+        ]
+      ],
+      [
+        2998,
+        2998,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s8 terrainText[10][12];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(terrainText, 0x800f29f4, 120);\n",
+          3943
+        ]
+      ],
+      [
+        3001,
+        3001,
+        [
+          3949
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/battle/item_reveal.c",
+    "upstream_sha256": "986e17790e94153afdc51280f800dc0e3859e1692ebdd5e0d7c43e97f96a1522",
+    "vita_sha256": "4d257c0faed31233a8903aa4ca8cece76f8c2a8703e5c1be25bab54283f72603",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        288,
+        288,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 animData[32];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(animData, 0x800ff7cc, 64);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        292,
+        292,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/battle/math.c",
+    "upstream_sha256": "718d4232855ef1d88130f8e467957a17426b460b28bcff1a03cc963d5088d564",
+    "vita_sha256": "2958459ee02e66e4ce044f0672b1d219c9746c8f874828f17ab3fe0ca25a0519",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          949
+        ]
+      ],
+      [
+        47,
+        47,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "u8 gAdvantage[49][49];\n",
+          431
+        ]
+      ],
+      [
+        194,
+        194,
+        [
+          949
+        ]
+      ],
+      [
+        195,
+        195,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u16 gClassBlockChance[10];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gClassBlockChance, 0x800f2048, 20);\n",
+          431
+        ]
+      ],
+      [
+        200,
+        200,
+        [
+          949
+        ]
+      ],
+      [
+        201,
+        201,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "u8 gLevelDisparityBonus[160];\n",
+          431
+        ]
+      ],
+      [
+        211,
+        211,
+        [
+          949
+        ]
+      ],
+      [
+        212,
+        212,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gTerrainBonus[14];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gTerrainBonus, 0x800f20fc, 28);\n",
+          431
+        ]
+      ],
+      [
+        226,
+        226,
+        [
+          949
+        ]
+      ],
+      [
+        227,
+        227,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gTerrainPreference[14];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gTerrainPreference, 0x800f2118, 28);\n",
+          431
+        ]
+      ],
+      [
+        241,
+        241,
+        [
+          949
+        ]
+      ],
+      [
+        242,
+        242,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "BigInt gExperienceLevels[113];\n",
+          431
+        ]
+      ],
+      [
+        300,
+        300,
+        [
+          949
+        ]
+      ],
+      [
+        301,
+        301,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gClassBaseAttack[10];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gClassBaseAttack, 0x800f2844, 20);\n",
+          431
+        ]
+      ],
+      [
+        306,
+        306,
+        [
+          949
+        ]
+      ],
+      [
+        307,
+        307,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gClassBaseDefense[10];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gClassBaseDefense, 0x800f2858, 20);\n",
+          431
+        ]
+      ],
+      [
+        312,
+        312,
+        [
+          949
+        ]
+      ],
+      [
+        313,
+        313,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gClassBaseMaxHp[10];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gClassBaseMaxHp, 0x800f286c, 20);\n",
+          431
+        ]
+      ],
+      [
+        318,
+        318,
+        [
+          949
+        ]
+      ],
+      [
+        319,
+        319,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gClassBaseAgility[10];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gClassBaseAgility, 0x800f2880, 20);\n",
+          431
+        ]
+      ],
+      [
+        324,
+        324,
+        [
+          949
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/audio.c",
+    "upstream_sha256": "b4f6a37c0aa9a3f8d5a0784041e404eb4809508db06f779f42e835aae48c10b1",
+    "vita_sha256": "29e96bb6955b60f104e721467b680934ad8c33915bda75c05b9dfd521c1cf40e",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          1349
+        ]
+      ],
+      [
+        9,
+        9,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s16 gVolumeCurve[128];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        18,
+        18,
+        [
+          1349
+        ]
+      ],
+      [
+        19,
+        19,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u32 gVabSoundBufferAddr[4];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gVabSoundBufferAddr, 0x80106ffc, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        20,
+        20,
+        [
+          1349
+        ]
+      ],
+      [
+        21,
+        21,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s32 gSeqDataOffsets[39][8];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        62,
+        62,
+        [
+          1349
+        ]
+      ],
+      [
+        63,
+        63,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s16 gSeqTaggedIDs[38][8];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        103,
+        103,
+        [
+          1349
+        ]
+      ],
+      [
+        104,
+        104,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "SeqProperties gSeqProperties[38];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gSeqProperties, 0x8010774c, 114);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        116,
+        116,
+        [
+          1349
+        ]
+      ],
+      [
+        117,
+        117,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "SfxProperties gSfxProperties[269];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        254,
+        254,
+        [
+          1349
+        ]
+      ],
+      [
+        255,
+        255,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "XaProperties gXaProperties[188];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        445,
+        445,
+        [
+          1349
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/card.c",
+    "upstream_sha256": "739c7e19eb9846fdf5154863ab34d552baf6eb2b610820097e9ec792e3204928",
+    "vita_sha256": "f21d4f810d4acb94b793a9e5c32dcaf06fd97e51e4574f161ae0a67ae9dac772",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          751
+        ]
+      ],
+      [
+        33,
+        33,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gCardFilePath[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gCardFilePath, 0x800f554c, 20);\n",
+          749
+        ]
+      ],
+      [
+        34,
+        34,
+        [
+          751
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/character_names.c",
+    "upstream_sha256": "eee6fcff4871564962358d69145884513518932fc253b3cd6260e7c19fcee459",
+    "vita_sha256": "a11614cf0aafe90ffb8c47c8e97f9dee5405bd881e79e1e072d325c15064c4f4",
+    "edits": [
+      [
+        5,
+        5,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s8 gCharacterNames[35][7];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        11,
+        11,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        12,
+        12,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s8 gUnitTypeNames[86][11];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        29,
+        29,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        30,
+        30,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s8 gItemNames[139][13];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        171,
+        171,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/engine.c",
+    "upstream_sha256": "641654fa90bb330e292f88834cf814a566473a65ab282d0aebc7f3738ba53cca",
+    "vita_sha256": "93a4c638d0c8c91099f5138ab2b6e0f985290b9628459a58c3aca158f0482eb2",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          240
+        ]
+      ],
+      [
+        250,
+        250,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 mapCursorAnimData[32 / sizeof(s16)];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(mapCursorAnimData, 0x800f0a34, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        258,
+        258,
+        [
+          240
+        ]
+      ],
+      [
+        471,
+        471,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static Quad compassLetterQuads[4];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(compassLetterQuads, 0x800f0a84, 128);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        476,
+        476,
+        [
+          240
+        ]
+      ],
+      [
+        555,
+        555,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 overheadMapZoomLevels[BATTLE_CT];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(overheadMapZoomLevels, 0x800f0b04, 88);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        559,
+        559,
+        [
+          240
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/glyphs.c",
+    "upstream_sha256": "ae981f7deae1b264fe43ba8fc4c2dbf67c188903d38d2e54091920dd7bd4c54f",
+    "vita_sha256": "b6292da14bc2551e6a7819c95d26aa95b306c6512b54648c59d4abfba3f3ed4e",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStripGroup_800f0b84[14];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStripGroup_800f0b84, 0x800f0b84, 14);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        5,
+        5,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        6,
+        6,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStripGroup_800f0b94[7];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStripGroup_800f0b94, 0x800f0b94, 7);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        7,
+        7,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        8,
+        8,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStripGroup_800f0b9c[5];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStripGroup_800f0b9c, 0x800f0b9c, 5);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        9,
+        9,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        12,
+        12,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStripGroup_800f0ba8[7];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStripGroup_800f0ba8, 0x800f0ba8, 7);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        13,
+        13,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        14,
+        14,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStripGroup_800f0bb0[7];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStripGroup_800f0bb0, 0x800f0bb0, 7);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        15,
+        15,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        16,
+        16,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStripGroup_800f0bb8[8];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStripGroup_800f0bb8, 0x800f0bb8, 8);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        17,
+        17,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        18,
+        18,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStripGroup_800f0bc0[18];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStripGroup_800f0bc0, 0x800f0bc0, 18);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        20,
+        20,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        95,
+        95,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_01[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_01, 0x800f0d10, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        111,
+        111,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_02[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_02, 0x800f0d20, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        127,
+        127,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_03[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_03, 0x800f0d30, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        143,
+        143,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_04[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_04, 0x800f0d40, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        159,
+        159,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_05[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_05, 0x800f0d50, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        175,
+        175,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_06[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_06, 0x800f0d60, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        191,
+        191,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_07[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_07, 0x800f0d70, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        207,
+        207,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_08[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_08, 0x800f0d80, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        223,
+        223,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_09[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_09, 0x800f0d90, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        239,
+        239,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_0A[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_0A, 0x800f0da0, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        255,
+        255,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_0B[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_0B, 0x800f0db0, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        271,
+        271,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_0C[16];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_0C, 0x800f0dc0, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        287,
+        287,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_4B[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_4B, 0x800f0dd0, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        315,
+        315,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_4C[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_4C, 0x800f0dec, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        343,
+        343,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_4D[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_4D, 0x800f0e08, 20);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        363,
+        363,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_4E[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_4E, 0x800f0e1c, 20);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        383,
+        383,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_4F[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_4F, 0x800f0e30, 20);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        403,
+        403,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_50[12];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_50, 0x800f0e44, 12);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        406,
+        406,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_51[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_51, 0x800f0e50, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        434,
+        434,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_52[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_52, 0x800f0e6c, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        462,
+        462,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_53[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_53, 0x800f0e88, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        490,
+        490,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_54[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_54, 0x800f0ea4, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        518,
+        518,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_55[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_55, 0x800f0ec0, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        546,
+        546,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_56[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_56, 0x800f0edc, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        574,
+        574,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_57[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_57, 0x800f0ef8, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        602,
+        602,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_58[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_58, 0x800f0f14, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        630,
+        630,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_59[28];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_59, 0x800f0f30, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        658,
+        658,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        659,
+        659,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_5A[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_5A, 0x800f0f4c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        691,
+        691,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_5B[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_5B, 0x800f0f6c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        707,
+        707,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_5C[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_5C, 0x800f0f8c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        739,
+        739,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_5D[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_5D, 0x800f0fac, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        771,
+        771,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_5E[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_5E, 0x800f0fcc, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        803,
+        803,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_5F[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_5F, 0x800f0fec, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        819,
+        819,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_60[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_60, 0x800f100c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        835,
+        835,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_61[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_61, 0x800f102c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        867,
+        867,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_62[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_62, 0x800f104c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        899,
+        899,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_63[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_63, 0x800f106c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        915,
+        915,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_64[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_64, 0x800f108c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        947,
+        947,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_65[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_65, 0x800f10ac, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        963,
+        963,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_66[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_66, 0x800f10cc, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        979,
+        979,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_67[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_67, 0x800f10ec, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        995,
+        995,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_68[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_68, 0x800f110c, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1011,
+        1011,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_C8[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_C8, 0x800f112c, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1018,
+        1018,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_C9[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_C9, 0x800f1150, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1025,
+        1025,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_CA[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_CA, 0x800f1174, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1032,
+        1032,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_CB[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_CB, 0x800f1198, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1039,
+        1039,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_CC[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_CC, 0x800f11bc, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1046,
+        1046,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_CD[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_CD, 0x800f11e0, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1053,
+        1053,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_CE[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_CE, 0x800f1204, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1060,
+        1060,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_CF[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_CF, 0x800f1228, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1067,
+        1067,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_D0[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_D0, 0x800f124c, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1074,
+        1074,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_D1[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_D1, 0x800f1270, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1081,
+        1081,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_D2[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_D2, 0x800f1294, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1088,
+        1088,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_D3[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_D3, 0x800f12b8, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1095,
+        1095,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_D4[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_D4, 0x800f12dc, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1102,
+        1102,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_D5[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_D5, 0x800f1300, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1109,
+        1109,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_D6[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_D6, 0x800f1324, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1116,
+        1116,
+        [
+          "#endif\n",
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gGlyphStrip_D7[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gGlyphStrip_D7, 0x800f1348, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1123,
+        1123,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        1162,
+        1162,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gClassIconStartingGlyph[9];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gClassIconStartingGlyph, 0x800f16cc, 9);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1166,
+        1166,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/graphics.c",
+    "upstream_sha256": "aa06c982a43a6b479f2ba9e4feee299d3db3aebb2060f61a23fc7e4c27039dac",
+    "vita_sha256": "5ef630e778f7d6718c2c70b002c21ff06bb13d917e5b6eb82a23df473df7282f",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          1559
+        ]
+      ],
+      [
+        730,
+        730,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s32 indices[10][2];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(indices, 0x80106844, 80);\n",
+          1557
+        ]
+      ],
+      [
+        732,
+        732,
+        [
+          1559
+        ]
+      ],
+      [
+        1857,
+        1857,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewObstructionOfsFlat[100];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewObstructionOfsFlat, 0x80106894, 100);\n",
+          1557
+        ]
+      ],
+      [
+        1864,
+        1864,
+        [
+          1559
+        ]
+      ],
+      [
+        1865,
+        1865,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsLevelW[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsLevelW, 0x801068f8, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1873,
+        1873,
+        [
+          1559
+        ]
+      ],
+      [
+        1874,
+        1874,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsLevelE[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsLevelE, 0x80106974, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1882,
+        1882,
+        [
+          1559
+        ]
+      ],
+      [
+        1883,
+        1883,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsLevelS[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsLevelS, 0x801069f0, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1891,
+        1891,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsLevelN[118];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsLevelN, 0x80106a6c, 118);\n",
+          1557
+        ]
+      ],
+      [
+        1899,
+        1899,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsAboveW[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsAboveW, 0x80106ae4, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1907,
+        1907,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsAboveE[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsAboveE, 0x80106b60, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1915,
+        1915,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsAboveS[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsAboveS, 0x80106bdc, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1923,
+        1923,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsAboveN[118];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsAboveN, 0x80106c58, 118);\n",
+          1557
+        ]
+      ],
+      [
+        1931,
+        1931,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsBelowW[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsBelowW, 0x80106cd0, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1939,
+        1939,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsBelowE[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsBelowE, 0x80106d4c, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1947,
+        1947,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsBelowS[124];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsBelowS, 0x80106dc8, 124);\n",
+          1557
+        ]
+      ],
+      [
+        1955,
+        1955,
+        [
+          1559,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s8 sViewOfsBelowN[118];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sViewOfsBelowN, 0x80106e44, 118);\n",
+          1557
+        ]
+      ],
+      [
+        1963,
+        1963,
+        [
+          1559
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/movie_state.c",
+    "upstream_sha256": "45f77297d925ad9937c6711032285de296ee3a5191f31ef0951e7d00c1df0377",
+    "vita_sha256": "8291a00efec2f4a4844e85da8b492d828fa036753959dca93866cb04a7d0c0b2",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          202
+        ]
+      ],
+      [
+        26,
+        26,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static MovieInfo movies[17];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(movies, 0x800f53e8, 340);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        36,
+        36,
+        [
+          202
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/spell_sounds.c",
+    "upstream_sha256": "4f087a9ed97a84d59e2ba0d5f3bc2896e43db866ef5ad0211ff175b96fb2915c",
+    "vita_sha256": "9d6c8857bd9d55eff7b72de644dcda0744359b6dd92fe07c8c7b659f4ac0dd1b",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s16 gSpellSounds[72];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        23,
+        23,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        24,
+        24,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s16 gSpellSounds2[72];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        98,
+        98,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/text.c",
+    "upstream_sha256": "fd2b26e7afc01ae4e675784318ee9a3e90f3b7f55b103556dba59efdc99fefaf",
+    "vita_sha256": "8ccc0e5718c5399dd69f330f146e9bec428efd967b10966ae7f8f4eadfc9b02a",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          1071
+        ]
+      ],
+      [
+        832,
+        833,
+        [
+          "#if defined(VH_RUNTIME_DATA)\n",
+          "u8 sFontGlyphBitmaps[156][9];\n",
+          128
+        ]
+      ],
+      [
+        840,
+        840,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static u8 mappings[128];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(mappings, 0x80101264, 128);\n",
+          1017
+        ]
+      ],
+      [
+        847,
+        847,
+        [
+          1071
+        ]
+      ],
+      [
+        868,
+        868,
+        [
+          "#ifndef VH_RUNTIME_DATA\n"
+        ]
+      ],
+      [
+        875,
+        875,
+        [
+          1071
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/events/fx_scenes.c",
+    "upstream_sha256": "8d357644b1165fd960aab9902a082b1bfa08baf936fd5890ccd6f887a154876a",
+    "vita_sha256": "d1480f3f4cb1306936ddd93b82bef2f74b8d1b8291e01efbcdb15258d8917d10",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          665
+        ]
+      ],
+      [
+        18,
+        18,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sSparkleAnimData_80101838[14];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sSparkleAnimData_80101838, 0x80101838, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        21,
+        21,
+        [
+          665
+        ]
+      ],
+      [
+        111,
+        111,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 animData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(animData, 0x80101854, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        116,
+        116,
+        [
+          665
+        ]
+      ],
+      [
+        406,
+        406,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sCluts_801230a4[4];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sCluts_801230a4, 0x801230a4, 8);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        407,
+        407,
+        [
+          665
+        ]
+      ],
+      [
+        414,
+        414,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 splashAnimData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(splashAnimData, 0x801018b0, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        417,
+        417,
+        [
+          665
+        ]
+      ],
+      [
+        862,
+        862,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sCluts_80101900[8 / sizeof(s16)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sCluts_80101900, 0x80101900, 8);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        863,
+        863,
+        [
+          665
+        ]
+      ],
+      [
+        867,
+        867,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 animData[35];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(animData, 0x80101908, 70);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        871,
+        871,
+        [
+          665
+        ]
+      ],
+      [
+        1995,
+        1995,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 animData[40 / sizeof(s16)];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(animData, 0x8010196c, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1999,
+        1999,
+        [
+          665
+        ]
+      ],
+      [
+        2044,
+        2044,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sExplosionAnimData_801019b4[52 / sizeof(s16)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sExplosionAnimData_801019b4, 0x801019b4, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        2049,
+        2049,
+        [
+          665
+        ]
+      ],
+      [
+        2050,
+        2050,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sFlashingPatternsGfx_801019e8[20 / sizeof(s16)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sFlashingPatternsGfx_801019e8, 0x801019e8, 20);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        2054,
+        2054,
+        [
+          665
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/map_11_26_29.c",
+    "upstream_sha256": "058fc676caf12df596eee70dbdfbfa5421c82123993628de601865b2498ee964",
+    "vita_sha256": "69f87c97d4e02824dfc1fb7e566b2721f1ae7aeba116a6c0b6a32733e3e04e10",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        10,
+        10,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapTileModel sMapTileModel_80100514;\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapTileModel_80100514, 0x80100514, 304);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        68,
+        68,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        69,
+        69,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapTileModel sMapTileModel_80100644;\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapTileModel_80100644, 0x80100644, 304);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        127,
+        127,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        128,
+        128,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sGfxSets_80100774[9][18];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sGfxSets_80100774, 0x80100774, 324);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        181,
+        181,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/map_13_15.c",
+    "upstream_sha256": "44469d5d26e614b3350812ec255243b1cbb72bedb883b5d257bf9a09fd3d6c13",
+    "vita_sha256": "15c10fe5dd33ca200205fcaf5b68ef2e6dba4ec00bf14f591e62989c2bbde82a",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        96,
+        96,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapTileModel sMapTileModel_800fff88;\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapTileModel_800fff88, 0x800fff88, 304);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        154,
+        154,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        155,
+        155,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapTileModel sMapTileModel_801000b8;\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapTileModel_801000b8, 0x801000b8, 304);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        213,
+        213,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        716,
+        716,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 splashAnimData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(splashAnimData, 0x80100374, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        719,
+        719,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        1243,
+        1243,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapTileModel sMapTileModel_8010039c;\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapTileModel_8010039c, 0x8010039c, 304);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1301,
+        1301,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        1413,
+        1413,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 splashAnimData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(splashAnimData, 0x801004cc, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1416,
+        1416,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/map_28_31.c",
+    "upstream_sha256": "3c311016b24d3ec6ba65fba7bb8504def927eb63c3623557a808f5f600a6d535",
+    "vita_sha256": "1676a5f313e404ccbf1ced8e03e25b3b115aee04eb8e5b19de711709be3a4ed3",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        235,
+        235,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 flameAnimData_Slow[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(flameAnimData_Slow, 0x80100924, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        238,
+        238,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/map_32.c",
+    "upstream_sha256": "35a491ab2f644c0851d148134a231fe329065e447493dd33c0400c80b0144cbd",
+    "vita_sha256": "5b3cb6bd8502bf86c976dcbe5a51dca27b34e7b3f8b7c8b6d7858259bffcf415",
+    "edits": [
+      [
+        15,
+        15,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "MapTileModel sMapTileModels_801009bc[4];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        18,
+        18,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/map_35.c",
+    "upstream_sha256": "362cdd2011c0cc3833bf41bcf8002de580d75c4ac4ebacdb01404b829b8aaca9",
+    "vita_sha256": "f6bce6443c01ba072da6d9b3f18b4d01f63a00b70f285a8c5a3ce08593bd8a4b",
+    "edits": [
+      [
+        17,
+        17,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "MapTileModel sMapTileModel_80100e9c;\n",
+          "#else\n"
+        ]
+      ],
+      [
+        20,
+        20,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/map_38.c",
+    "upstream_sha256": "e334f54665bbc94733381fa3cca8df4d3b339267efe1604bf63209a15ae8fa54",
+    "vita_sha256": "94b5ae05b102ba9841754ef2d7ee383a92804321786b61fcc462f85db5891f0c",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        510,
+        510,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 splashAnimData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(splashAnimData, 0x80100fe4, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        513,
+        513,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/objects.c",
+    "upstream_sha256": "99db2839a723fd5ca2ebb0ec0aa74f5de2fa03a58ca2006fb73a7ced651bb879",
+    "vita_sha256": "6d9c82316d1f068b28a0620feaf6d3e08d5b3add22ba0a676c75d76c1a387ad1",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        1097,
+        1097,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static u8 mimicData[80];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(mimicData, 0x800f6e54, 80);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1104,
+        1104,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/setup_objects.c",
+    "upstream_sha256": "e0a8af9ca5eee68751095ed3e5ed77a333fe8ed09d2fbbf9bc68664ab7b7ddee",
+    "vita_sha256": "d4eadd253af8a236610edce8d1b66e9a444f84c9421cc4c8c26d3a51296b0461",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        30,
+        30,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map2[168 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map2, 0x800f63a8, 168);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        53,
+        53,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        54,
+        54,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map3[48 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map3, 0x800f6450, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        62,
+        62,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        74,
+        74,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map8[48 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map8, 0x800f64a8, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        79,
+        79,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        80,
+        80,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map10[48 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map10, 0x800f64d8, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        85,
+        85,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        86,
+        86,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map11[64 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map11, 0x800f6508, 64);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        92,
+        92,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        93,
+        93,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map12[56 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map12, 0x800f6548, 56);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        102,
+        102,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        103,
+        103,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map13_65[64 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map13_65, 0x800f6580, 64);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        109,
+        109,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        110,
+        110,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map14[80 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map14, 0x800f65c0, 80);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        117,
+        117,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        123,
+        123,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map16[48 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map16, 0x800f6620, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        131,
+        131,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        132,
+        132,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map17[104 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map17, 0x800f6650, 104);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        147,
+        147,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        148,
+        148,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map18_66[56 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map18_66, 0x800f66b8, 56);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        157,
+        157,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        158,
+        158,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map19[96 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map19, 0x800f66f0, 96);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        172,
+        172,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        173,
+        173,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map21_67[64 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map21_67, 0x800f6750, 64);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        183,
+        183,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        196,
+        196,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map24[72 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map24, 0x800f67c0, 72);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        207,
+        207,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        208,
+        208,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map25[96 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map25, 0x800f6808, 96);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        216,
+        216,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        217,
+        217,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map26[216 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map26, 0x800f6868, 216);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        246,
+        246,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        247,
+        247,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map27[72 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map27, 0x800f6940, 72);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        258,
+        258,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        264,
+        264,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map29[112 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map29, 0x800f6998, 112);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        273,
+        273,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        274,
+        274,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map30[184 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map30, 0x800f6a08, 184);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        299,
+        299,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        305,
+        305,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map33_68[112 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map33_68, 0x800f6ad0, 112);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        321,
+        321,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        322,
+        322,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map34[80 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map34, 0x800f6b40, 80);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        334,
+        334,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        335,
+        335,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map35[96 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map35, 0x800f6b90, 96);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        343,
+        343,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        349,
+        349,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map37[56 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map37, 0x800f6c00, 56);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        358,
+        358,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        365,
+        365,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map39[32 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map39, 0x800f6c50, 32);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        371,
+        371,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        372,
+        372,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map40[96 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map40, 0x800f6c70, 96);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        380,
+        380,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        381,
+        381,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map41[144 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map41, 0x800f6cd0, 144);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        392,
+        392,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        393,
+        393,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map42[56 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map42, 0x800f6d60, 56);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        402,
+        402,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        403,
+        403,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static MapObject sMapObjects_Map43[56 / sizeof(MapObject)];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sMapObjects_Map43, 0x800f6d98, 56);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        412,
+        412,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/maps/unpack.c",
+    "upstream_sha256": "9da3ad22a2a0aebf86399e31cb283c12d9d2cfe021706f4669a15e27917b5186",
+    "vita_sha256": "08c3d8f64134b8d23c1802965a61a6713ad30f9d1ea60a08640c9c946ddfc57b",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          49
+        ]
+      ],
+      [
+        11,
+        11,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static SlidingFace sSlidingFaces[76];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sSlidingFaces, 0x80101b54, 608);\n",
+          47
+        ]
+      ],
+      [
+        26,
+        26,
+        [
+          49
+        ]
+      ],
+      [
+        251,
+        251,
+        [
+          "#ifndef VH_RUNTIME_DATA\n"
+        ]
+      ],
+      [
+        321,
+        321,
+        [
+          49
+        ]
+      ],
+      [
+        322,
+        322,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 D_801020A0[8];\n",
+          "PC_RETAIL_COPY_ON_SETUP(D_801020A0, 0x801020a0, 8);\n",
+          47
+        ]
+      ],
+      [
+        323,
+        323,
+        [
+          49,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 D_801020A8[8];\n",
+          "PC_RETAIL_COPY_ON_SETUP(D_801020A8, 0x801020a8, 8);\n",
+          47
+        ]
+      ],
+      [
+        324,
+        324,
+        [
+          49,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 D_801020B0[8];\n",
+          "PC_RETAIL_COPY_ON_SETUP(D_801020B0, 0x801020b0, 8);\n",
+          47
+        ]
+      ],
+      [
+        325,
+        325,
+        [
+          49,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 D_801020B8[8];\n",
+          "PC_RETAIL_COPY_ON_SETUP(D_801020B8, 0x801020b8, 8);\n",
+          47
+        ]
+      ],
+      [
+        326,
+        326,
+        [
+          49
+        ]
+      ],
+      [
+        333,
+        333,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 D_801020E0[8];\n",
+          "PC_RETAIL_COPY_ON_SETUP(D_801020E0, 0x801020e0, 8);\n",
+          47
+        ]
+      ],
+      [
+        334,
+        334,
+        [
+          49,
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 D_801020E8[12];\n",
+          "PC_RETAIL_COPY_ON_SETUP(D_801020E8, 0x801020e8, 12);\n",
+          47
+        ]
+      ],
+      [
+        335,
+        335,
+        [
+          49
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/casting_main.c",
+    "upstream_sha256": "74bf8e64d05fe0aff9d7e361222b57045aca7f29af74352653a008c021773193",
+    "vita_sha256": "5b723c79e81709f954b285dcf8c4b24082cade3a148ba282ff06a83a18520c51",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          1893
+        ]
+      ],
+      [
+        204,
+        204,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sColorsAnimData_800feee0[64];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sColorsAnimData_800feee0, 0x800feee0, 128);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        212,
+        212,
+        [
+          1893
+        ]
+      ],
+      [
+        1222,
+        1222,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 splashAnimData[40 / sizeof(s16)];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(splashAnimData, 0x800fef60, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1225,
+        1225,
+        [
+          1893
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/dagger_storm.c",
+    "upstream_sha256": "57fc21146abc4c59f5bcf4da72846d9d5cc845305c11d2a433dd85b1d465a337",
+    "vita_sha256": "538e1a8eec19b76e144aeed5faf234689c9d72e3508aa21b03baa57d8fcd94b0",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        10,
+        10,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sExplosionAnimData_800ff520[26];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sExplosionAnimData_800ff520, 0x800ff520, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        15,
+        15,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        16,
+        16,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sExplosionAnimData_800ff554[26];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sExplosionAnimData_800ff554, 0x800ff554, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        21,
+        21,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/dark_fire.c",
+    "upstream_sha256": "ee008227b449a0c20e7629d3f3729779655b1562afd94625b41accdceb73e571",
+    "vita_sha256": "3e8ac71365fd125be956917eb183bec04d390b0f52da05c2ee773b937264829f",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        11,
+        11,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sDarkFireSphereAnimData_800ff344[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sDarkFireSphereAnimData_800ff344, 0x800ff344, 72);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        29,
+        29,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        30,
+        30,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gSparkleAnimData_800ff38c[14];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gSparkleAnimData_800ff38c, 0x800ff38c, 28);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        33,
+        33,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        34,
+        34,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sExplosionAnimData_800ff3a8[26];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sExplosionAnimData_800ff3a8, 0x800ff3a8, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        39,
+        39,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        40,
+        40,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gExplosionAnimData_800ff3dc[26];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gExplosionAnimData_800ff3dc, 0x800ff3dc, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        45,
+        45,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        50,
+        50,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sSmokeAnimData_800ff438[24];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sSmokeAnimData_800ff438, 0x800ff438, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        53,
+        53,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        54,
+        54,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gLightningAnimData_800ff468[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gLightningAnimData_800ff468, 0x800ff468, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        58,
+        58,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        68,
+        68,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sImpactAnimData_800ff4d4[18];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sImpactAnimData_800ff4d4, 0x800ff4d4, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        71,
+        71,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/dark_hurricane.c",
+    "upstream_sha256": "3670f50dcf1709edb5fda5103a149082abcbf9860e46fcd41f66ffbfe593b9b8",
+    "vita_sha256": "cb7ae841eb7a00222604a769fc9d4e25b3b381ddd78311f54c9b6a6e59ab5e2d",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        38,
+        38,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gRockAnimData_800ff670[12];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gRockAnimData_800ff670, 0x800ff670, 24);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        40,
+        40,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        41,
+        41,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gSmokeAnimData_800ff688[24];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gSmokeAnimData_800ff688, 0x800ff688, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        44,
+        44,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/dynamo_hum.c",
+    "upstream_sha256": "64c862bc0f05563b9b3faa5fa35711d7f320a5de2c91bef6751ac5dbfd4edd3b",
+    "vita_sha256": "2dffe0e262880b6825a529d3b5a106f78e320a061118f7c8337ffb30fb318e3a",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        374,
+        374,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 explosionAnimData[26];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(explosionAnimData, 0x800ff6d4, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        379,
+        379,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        454,
+        454,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 animData[26];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(animData, 0x800ff708, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        457,
+        457,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/explosion.c",
+    "upstream_sha256": "5009fadd7d8b043938ee99ce8daf9bd02bee330cbd67f5bb6a77d742f1850e01",
+    "vita_sha256": "398185162300a8455d6d326822557b51309d9b9bea82c1e215709932cd75f927",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        88,
+        88,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 colorsAnimData[64];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(colorsAnimData, 0x800feda4, 128);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        96,
+        96,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        237,
+        237,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 explosionAnimData[26];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(explosionAnimData, 0x800fee5c, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        242,
+        242,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/faerie.c",
+    "upstream_sha256": "717599aedc2c64e04f5c4c72fa185bddcbb9b7c6ec5a9bd63d13ab0834b3edfc",
+    "vita_sha256": "2c862fcadb02c3597684dbcdbe5b862a30cb10881673eb7d993b93b3ba248a85",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          532
+        ]
+      ],
+      [
+        19,
+        19,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gSmokeAnimData_800ff1b0[24];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gSmokeAnimData_800ff1b0, 0x800ff1b0, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        22,
+        22,
+        [
+          532
+        ]
+      ],
+      [
+        41,
+        41,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sFaerieAnimData_800ff27c[8];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sFaerieAnimData_800ff27c, 0x800ff27c, 16);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        43,
+        43,
+        [
+          532
+        ]
+      ],
+      [
+        44,
+        44,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sSparkleAnimData_800ff28c[22];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sSparkleAnimData_800ff28c, 0x800ff28c, 44);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        48,
+        48,
+        [
+          532
+        ]
+      ],
+      [
+        49,
+        49,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sSparkleAnimData_800ff2b8[70];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sSparkleAnimData_800ff2b8, 0x800ff2b8, 140);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        57,
+        57,
+        [
+          532
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/hit_effects.c",
+    "upstream_sha256": "e1b3cdf3f687bd994026acc4dae5aa40744fe42d26a8f5786f50e01acab18341",
+    "vita_sha256": "40be3009bae55487b671b933f1ef5aa9d5fd3f6cd88cd0a7e35865498bb60899",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          1931
+        ]
+      ],
+      [
+        14,
+        14,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 impactAnimData[18];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(impactAnimData, 0x800fe988, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        17,
+        17,
+        [
+          1931
+        ]
+      ],
+      [
+        24,
+        24,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 smokeAnimData[24];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(smokeAnimData, 0x800fe9e0, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        27,
+        27,
+        [
+          1931
+        ]
+      ],
+      [
+        28,
+        28,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 sparkleAnimData[18];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(sparkleAnimData, 0x800fea10, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        31,
+        31,
+        [
+          1931
+        ]
+      ],
+      [
+        32,
+        32,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 flameAnimData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(flameAnimData, 0x800fea34, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        35,
+        35,
+        [
+          1931
+        ]
+      ],
+      [
+        36,
+        36,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 lightningAnimData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(lightningAnimData, 0x800fea5c, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        40,
+        40,
+        [
+          1931
+        ]
+      ],
+      [
+        834,
+        834,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sFlameAnimData_800fead4[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sFlameAnimData_800fead4, 0x800fead4, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        837,
+        837,
+        [
+          1931
+        ]
+      ],
+      [
+        838,
+        838,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sLightningAnimData_800feafc[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sLightningAnimData_800feafc, 0x800feafc, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        842,
+        842,
+        [
+          1931
+        ]
+      ],
+      [
+        1335,
+        1335,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sImpactAnimData_800feb44[18];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sImpactAnimData_800feb44, 0x800feb44, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1338,
+        1338,
+        [
+          1931
+        ]
+      ],
+      [
+        1340,
+        1340,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sRockAnimData_800feb68[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sRockAnimData_800feb68, 0x800feb68, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1343,
+        1343,
+        [
+          1931
+        ]
+      ],
+      [
+        1345,
+        1345,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sCloudAnimData_800feb90[24];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sCloudAnimData_800feb90, 0x800feb90, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1348,
+        1348,
+        [
+          1931
+        ]
+      ],
+      [
+        1752,
+        1752,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 impactAnimData[18];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(impactAnimData, 0x800febc0, 36);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1755,
+        1755,
+        [
+          1931
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/lightning.c",
+    "upstream_sha256": "67bac78e266244cfe5d9b0524026e3aae623a96d7f6b0320791b1f8edba33328",
+    "vita_sha256": "7400960c89b41f97573365ec71abd0a6c497611b34769584ffae86207e45e95d",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          698
+        ]
+      ],
+      [
+        15,
+        15,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sGlobeAnimData_800fefe4[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sGlobeAnimData_800fefe4, 0x800fefe4, 64);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        19,
+        19,
+        [
+          698
+        ]
+      ],
+      [
+        20,
+        20,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sGlobeAnimData_800ff024[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sGlobeAnimData_800ff024, 0x800ff024, 64);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        24,
+        24,
+        [
+          698
+        ]
+      ],
+      [
+        25,
+        25,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sLightningAnimData_800ff064[32];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sLightningAnimData_800ff064, 0x800ff064, 64);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        30,
+        30,
+        [
+          698
+        ]
+      ],
+      [
+        31,
+        31,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sExplosionAnimData_800ff0a4[26];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sExplosionAnimData_800ff0a4, 0x800ff0a4, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        36,
+        36,
+        [
+          698
+        ]
+      ],
+      [
+        144,
+        144,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 lightningAnimData[88 / sizeof(s16)];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(lightningAnimData, 0x800ff0d8, 88);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        151,
+        151,
+        [
+          698
+        ]
+      ],
+      [
+        152,
+        152,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 globeAnimData[64 / sizeof(s16)];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(globeAnimData, 0x800ff130, 64);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        156,
+        156,
+        [
+          698
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/lightning_bolt.c",
+    "upstream_sha256": "f2d6c2e7729e3529590b84ef80962b7bda5e7013d798ee9ce824c5278a028d2c",
+    "vita_sha256": "eac17c8e25078c12d0a06896073a695bf42f1264539c843d0cdb44c8164d0f8e",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        88,
+        88,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 lightningAnimData[64];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(lightningAnimData, 0x800fed24, 128);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        97,
+        97,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/restoration.c",
+    "upstream_sha256": "2742e9f0005dc917fddeb397d865a1d6c6036c05c0a73395f804de9a49c9bd69",
+    "vita_sha256": "a17be718ccc7199d5c55661b0bc2bac64c9f54c8abdd96880ce9a3c9869c0d78",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        400,
+        400,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 sparkleAnimData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(sparkleAnimData, 0x800ff5d0, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        403,
+        403,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/salamander.c",
+    "upstream_sha256": "504e47ca01637b6d92f071b478a654f2edcead234ee27383885ced42048206ec",
+    "vita_sha256": "5cc5eb980111d3c7909ff3f7b648c1a21037b743078861e8e9c5f8120eb8ca5e",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        877,
+        877,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gFlameAnimData_800ff8a4[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gFlameAnimData_800ff8a4, 0x800ff8a4, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        880,
+        880,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/shared_fx.c",
+    "upstream_sha256": "8294325ad3b09ea51e1718b9d0a18a234b0fa43a0b2545c98b3c3abc67bc4ce3",
+    "vita_sha256": "b3908c81791285d279e3acb6e730bc843704296534569677fa1b43b6a7452d0e",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        537,
+        537,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sSparkleAnimData_800ff980[24];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sSparkleAnimData_800ff980, 0x800ff980, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        541,
+        541,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        868,
+        868,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 icons[44];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(icons, 0x800ff9b0, 88);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        873,
+        873,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        983,
+        983,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sSmokeAnimData_800ffa08[24];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sSmokeAnimData_800ffa08, 0x800ffa08, 48);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        986,
+        986,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        987,
+        987,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sPoisonAnimData_800ffa38[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sPoisonAnimData_800ffa38, 0x800ffa38, 72);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        992,
+        992,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        993,
+        993,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gExplosionAnimData_800ffa80[26];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gExplosionAnimData_800ffa80, 0x800ffa80, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        998,
+        998,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        999,
+        999,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "s16 gSparkleAnimData_800ffab4[36];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gSparkleAnimData_800ffab4, 0x800ffab4, 72);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1004,
+        1004,
+        [
+          "#endif\n"
+        ]
+      ],
+      [
+        1052,
+        1052,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 explosionAnimData[26];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(explosionAnimData, 0x800ffafc, 52);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        1057,
+        1057,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/summon_crest.c",
+    "upstream_sha256": "d263d5ac36f54a517ab7d244fbe8cf96c54b6d15a105af730696e96173d04060",
+    "vita_sha256": "51612bd00d52b6bb472979e20604dfc70b45e0068c5df1b5cde1261cbed9fc16",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        278,
+        278,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static s16 sLightningAnimData_800febe4[20];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sLightningAnimData_800febe4, 0x800febe4, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        282,
+        282,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/spells/support_magic.c",
+    "upstream_sha256": "251e58f034ddca23caeee60a8e7bad2256ccf4c67e3b7f9bf2340f233f5a48bd",
+    "vita_sha256": "72e19793174146bc35927f72e81492414ac6bbffbe669759cc1c54267b19413b",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        259,
+        259,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static s16 poisonAnimData[20];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(poisonAnimData, 0x800fecd4, 40);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        262,
+        262,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/ui/supplies.c",
+    "upstream_sha256": "3fef0018c0cb0d3804fc9994d3aada8d4d251e14c6450e330ba913e63e174d3e",
+    "vita_sha256": "435875b8c9ea1577954d80a936fe544dd4d8b3ae919aabf50348e2d9a6cf7a33",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          2761
+        ]
+      ],
+      [
+        168,
+        168,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "   static u8 townShopIds[36];\n",
+          "   PC_RETAIL_COPY_ON_SETUP(townShopIds, 0x801f6a10, 36);\n",
+          2747
+        ]
+      ],
+      [
+        170,
+        170,
+        [
+          2761
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/units/load.c",
+    "upstream_sha256": "e4fb3b4c15707fa418b39cd400b51f107317fdfca393890cf0d9864aeff86f84",
+    "vita_sha256": "f5f667809a6c53e88c8c45541594c2b60e2bf7016d2071d04ced14ec521ebe8f",
+    "edits": [
+      [
+        3,
+        3,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          "#endif\n"
+        ]
+      ],
+      [
+        19,
+        19,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "static ItemIconStripInfo sItemIconStripInfo[10];\n",
+          "PC_RETAIL_COPY_ON_SETUP(sItemIconStripInfo, 0x800f2a6c, 100);\n",
+          "#else\n"
+        ]
+      ],
+      [
+        24,
+        24,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/world/dojo.c",
+    "upstream_sha256": "72c4e02fafc94b5d8ae69fb60c0ac517d5f7cab0115e21cf8cbb0cf551e77246",
+    "vita_sha256": "ee597a344c622485678164274933978b1b6d6cdc6de54d5dcf86b116fad38693",
+    "edits": [
+      [
+        0,
+        0,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "#include \"pc_retail_declared.h\"\n",
+          17
+        ]
+      ],
+      [
+        20,
+        20,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "u8 gClassAdvancementNames[18][17];\n",
+          15
+        ]
+      ],
+      [
+        25,
+        25,
+        [
+          17
+        ]
+      ],
+      [
+        26,
+        26,
+        [
+          "#ifdef VH_RUNTIME_FINAL_DATA\n",
+          "u8 gPartyClassAdvancements[12][3][2];\n",
+          "PC_RETAIL_COPY_ON_SETUP(gPartyClassAdvancements, 0x801f6b68, 72);\n",
+          15
+        ]
+      ],
+      [
+        32,
+        32,
+        [
+          17
+        ]
+      ],
+      [
+        39,
+        39,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s16 gDojoPortraitSet[62];\n",
+          15
+        ]
+      ],
+      [
+        102,
+        102,
+        [
+          17
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/world/town.c",
+    "upstream_sha256": "eb0e75e9d04ba5d23ca49ff3bfb9cbb9b83b0d79b8ec1985a012ce96b0b26b98",
+    "vita_sha256": "cd70b3ab1040a9a05a67613db78796b6900139018e4d4d3621e3a818de94dcdc",
+    "edits": [
+      [
+        16,
+        16,
+        [
+          "#ifdef VH_RUNTIME_DATA\n",
+          "s16 gTownPortraitSets[10][13];\n",
+          "#else\n"
+        ]
+      ],
+      [
+        48,
+        48,
+        [
+          "#endif\n"
+        ]
+      ]
+    ]
+  },
+  {
     "path": "platform/pc/src/libcd.c",
     "upstream_sha256": "b1ca56b45490464154cfb883dc96d0d578c0607e83eb61a3546a3b48ea2010f1",
-    "vita_sha256": "9db50db43f8dddff22de180708f6b74f109b2f92ea0c220e724fc5c8b5a20835",
+    "vita_sha256": "ece58ff1c1b2307005f6d2555cd4262058f80786a3e4c7d8c59e129d7a9c2702",
     "edits": [
       [
         10,
@@ -93,12 +4350,42 @@
       [
         12,
         12,
-        "#include \"pc_vita_log.h\"\n#ifdef VH_VITA_H264\n#include \"pc_vita_video.h\"\n#endif\n"
+        "#ifdef VH_XA_PREFETCH_WORKER\n#include \"pc_xa_prefetch.h\"\n#endif\n#include \"pc_vita_log.h\"\n#ifdef VH_VITA_H264\n#include \"pc_vita_video.h\"\n#endif\n"
+      ],
+      [
+        47,
+        47,
+        "static unsigned int s_movieFrameCounter;\nstatic struct {\n    uint64_t decodeTicks;\n    unsigned startMs, decoded, shown, missed, previousShown, xaReads, xaCached;\n} s_movieStats;\n\nvoid PC_CdMoviePresented(void) {\n    if (s_movieActive && s_movieStats.previousShown != s_movieStats.decoded) {\n        s_movieStats.previousShown = s_movieStats.decoded;\n        s_movieStats.shown++;\n    }\n}\n\nstatic void MovieReport(void) {\n    extern int s_totalFrames_80123268;\n    PC_LOG(\"[fmv] lba=%x elapsedMs=%u engineFrames=%u/%d mdecDecoded=%u mdecPresented=%u mdecMissing=%u \"\n           \"mdecDecodeMs=%.2f xaUnderruns=%u xaDiskSectors=%u xaCachedSectors=%u\\n\",\n           s_movieBaseLBA, SDL_GetTicks() - s_movieStats.startMs, s_movieFrameCounter, s_totalFrames_80123268,\n           s_movieStats.decoded, s_movieStats.shown, s_movieStats.missed,\n           1000.0 * s_movieStats.decodeTicks / SDL_GetPerformanceFrequency(),\n           PC_XaUnderruns(), s_movieStats.xaReads, s_movieStats.xaCached);\n}\n"
       ],
       [
         57,
         58,
-        "#ifdef VH_VITA_H264\nstatic int s_movieAv;\n#endif\nstatic void MovieHdClose(void) {\n    if (s_movieHd) {\n        PC_HdVideoClose();\n        s_movieHd = 0;\n    }\n#ifdef VH_VITA_H264\n    if (s_movieAv) {\n        PC_VitaVideoClose();\n        s_movieAv = 0;\n    }\n#endif\n    s_movieHdLBA = -1;\n}\n"
+        "#ifdef VH_VITA_H264\nstatic int s_movieAv;\nstatic int MoviePollAv(int frame, int subtick);\n#endif\nstatic void MovieHdClose(void) {\n    if (s_movieHd) {\n        PC_HdVideoClose();\n        s_movieHd = 0;\n    }\n#ifdef VH_VITA_H264\n    if (s_movieAv) {\n        PC_VitaVideoClose();\n        s_movieAv = 0;\n    }\n#endif\n    s_movieHdLBA = -1;\n}\n"
+      ],
+      [
+        193,
+        193,
+        "#ifdef VH_XA_PREFETCH_WORKER\n    PC_XaPrefetchMount(s_disc ? discImagePath : NULL);\n#endif\n"
+      ],
+      [
+        281,
+        281,
+        "                MovieReport();\n                MovieHdClose();\n"
+      ],
+      [
+        284,
+        285,
+        ""
+      ],
+      [
+        294,
+        294,
+        "            if (s_movieActive) {\n                MovieReport();\n                s_movieActive = 0;\n                MovieHdClose();\n                PC_MovieSubsClose();\n            }\n            PC_GpuSetMovieOverlay(NULL, 0, 0);\n"
+      ],
+      [
+        295,
+        296,
+        ""
       ],
       [
         363,
@@ -108,17 +4395,27 @@
       [
         367,
         368,
-        "        int remaining = target - PC_XaQueuedBuffers();\n        while (remaining > 0 && guard++ < XA_MAX_SECTORS_PER_PUMP) {\n"
+        "        int remaining = target - PC_XaQueuedBuffers();\n#ifdef VH_XA_PREFETCH_WORKER\n        int nextDiskLba = -1;\n        if (remaining > 0) PC_XaPrefetchHint(s_xaCursorLBA);\n#endif\n        while (remaining > 0 && guard++ < XA_MAX_SECTORS_PER_PUMP) {\n"
       ],
       [
         370,
         372,
-        "            /* No other disc reader runs inside this pump. Seek only to the\n             * first sector, and stream consecutive raw sectors from there. */\n            PcProfileTime io = PC_PROFILE_START();\n            int readable = (guard != 1 || fseek(s_disc, off, SEEK_SET) == 0) &&\n                fread(raw, 1, SECTOR_RAW_SIZE, s_disc) == (size_t)SECTOR_RAW_SIZE;\n            PC_PROFILE_END(PCP_XA_IO, io);\n            if (!readable) {\n"
+        "            /* No other disc reader runs inside this pump. Seek only to the\n             * first sector, and stream consecutive raw sectors from there. */\n            PcProfileTime io = PC_PROFILE_START();\n            int cached = 0, seekNeeded = guard == 1;\n#ifdef VH_XA_PREFETCH_WORKER\n            cached = PC_XaPrefetchCopy(s_xaCursorLBA, raw);\n            seekNeeded = nextDiskLba != s_xaCursorLBA;\n#endif\n            int readable = cached || ((!seekNeeded || fseek(s_disc, off, SEEK_SET) == 0) &&\n                fread(raw, 1, SECTOR_RAW_SIZE, s_disc) == (size_t)SECTOR_RAW_SIZE);\n#ifdef VH_XA_PREFETCH_WORKER\n            if (!cached && readable) nextDiskLba = s_xaCursorLBA + 1;\n#endif\n            PC_PROFILE_END(PCP_XA_IO, io);\n            if (!readable) {\n"
+      ],
+      [
+        384,
+        384,
+        "            if (s_movieActive) {\n                s_movieStats.xaCached += cached;\n                s_movieStats.xaReads += !cached;\n            }\n"
       ],
       [
         386,
         387,
         "            if (queued) { s_xaMatchedYet = 1; remaining--; }\n"
+      ],
+      [
+        398,
+        398,
+        "#ifdef VH_XA_PREFETCH_WORKER\n        if (s_xaStreaming) PC_XaPrefetchHint(s_xaCursorLBA);\n#endif\n"
       ],
       [
         400,
@@ -128,17 +4425,42 @@
       [
         555,
         555,
-        "#ifdef VH_VITA_H264\n        if (s_movieActive && s_movieBaseLBA == s_targetLBA) return 0;\n#endif\n"
+        "        /* Movie_Start can reissue CdRead2 while waiting for its own stream\n         * handshake. Keep this decoder and the associated XA clock alive. */\n        if (s_movieActive && s_movieBaseLBA == s_targetLBA) return 0;\n        if (s_movieActive) MovieReport();\n        MovieHdClose();\n"
+      ],
+      [
+        557,
+        557,
+        "            s_xaMatchedYet = 0;\n"
+      ],
+      [
+        570,
+        570,
+        "        memset(&s_movieStats, 0, sizeof(s_movieStats));\n        s_movieStats.startMs = SDL_GetTicks();\n"
       ],
       [
         574,
         576,
-        "        PC_MovieSubsOpen(s_movieBaseLBA);\n        MovieHdClose();\n#ifdef VH_VITA_H264\n        if (!PC_MovieSubsLoaded()) s_movieAv = PC_VitaVideoOpen(s_movieBaseLBA);\n        if (!s_movieAv)\n#endif\n            MovieHdTryOpen(s_movieBaseLBA);\n"
+        "        PC_MovieSubsOpen(s_movieBaseLBA);\n        PC_GpuSetMovieOverlay(NULL, 0, 0);\n#ifdef VH_VITA_H264\n        if (!PC_MovieSubsLoaded()) s_movieAv = PC_VitaVideoOpen(s_movieBaseLBA);\n        if (!s_movieAv)\n#endif\n            MovieHdTryOpen(s_movieBaseLBA);\n        const char *decoder = s_movieHd ? \"HD-replacement\" : \"MDEC\";\n#ifdef VH_VITA_H264\n        if (s_movieAv) decoder = \"AVPlayer\";\n#endif\n        PC_LOG(\"[fmv] lba=%x decoder=%s start\\n\", s_movieBaseLBA, decoder);\n"
+      ],
+      [
+        622,
+        623,
+        ""
+      ],
+      [
+        626,
+        626,
+        "\n#ifdef VH_VITA_H264\nstatic int MoviePollAv(int frame, int subtick) {\n    if (!s_movieAv) return 0;\n    if (PC_VitaVideoStep(frame, subtick)) return 1;\n    PC_LOG(\"[fmv] lba=%x decoder=MDEC fallbackFrame=%d\\n\", s_movieBaseLBA, frame);\n    MovieHdClose();\n    PC_GpuVitaMovieClear();\n    return 0;\n}\n#endif\n"
       ],
       [
         632,
         632,
-        "#ifdef VH_VITA_H264\n    if (s_movieAv) {\n        if (PC_VitaVideoStep(frameNo)) return;\n        PC_LOG(\"[h264] returning to MDEC at frame %d\\n\", frameNo);\n        MovieHdClose();\n    }\n#endif\n"
+        "#ifdef VH_VITA_H264\n    if (MoviePollAv(frameNo, 0)) return;\n#endif\n"
+      ],
+      [
+        641,
+        641,
+        "    if (frameNo == s_movieScanFrame) return;\n"
       ],
       [
         644,
@@ -158,7 +4480,22 @@
       [
         670,
         671,
-        "        int decoded;\n        profileStart = PC_PROFILE_START();\n        decoded = PC_MdecDecodeBS(s_movieBs, bsLen, w, h, s_movieFb);\n        PC_PROFILE_END(PCP_MDEC_DECODE, profileStart);\n        if (decoded == 0)\n"
+        "        int decoded;\n        uint64_t decodeStart = SDL_GetPerformanceCounter();\n        profileStart = PC_PROFILE_START();\n        decoded = PC_MdecDecodeBS(s_movieBs, bsLen, w, h, s_movieFb);\n        PC_PROFILE_END(PCP_MDEC_DECODE, profileStart);\n        s_movieStats.decodeTicks += SDL_GetPerformanceCounter() - decodeStart;\n        if (decoded == 0) {\n            s_movieStats.decoded++;\n"
+      ],
+      [
+        672,
+        672,
+        "            return;\n        }\n"
+      ],
+      [
+        673,
+        673,
+        "    s_movieStats.missed++;\n"
+      ],
+      [
+        710,
+        710,
+        "#ifdef VH_VITA_H264\n    else if (s_movieAv && s_movieFrameCounter &&\n             !MoviePollAv((int)s_movieFrameCounter, s_movieCallsSinceFrame))\n        MovieRenderFrame((int)s_movieFrameCounter);\n#endif\n"
       ]
     ]
   },
@@ -175,14 +4512,25 @@
     ]
   },
   {
+    "path": "platform/pc/src/pc_lang_font.c",
+    "upstream_sha256": "da154b0b7a60df2775cc1c44935c0cc1d06dee9d1f175ba61cf3f7d82079124f",
+    "vita_sha256": "da154b0b7a60df2775cc1c44935c0cc1d06dee9d1f175ba61cf3f7d82079124f",
+    "edits": []
+  },
+  {
     "path": "platform/pc/src/pc_raster.c",
     "upstream_sha256": "3e7c89730bf491c25403029b50fe768ca96685f0dafd559520d732d2eb268ebf",
-    "vita_sha256": "d1e06d651531841020efb9df6095613d9bff7b869e1529e06c7c6350eab19d96",
+    "vita_sha256": "8a8dd959cebddecbc5f0f87a3a7aa426c3f71995e45836ceecf24c771f56da4d",
     "edits": [
       [
         13,
         13,
         "#ifdef VH_VITA_GPU\n#include \"pc_vita_gpu.h\"\n#endif\n#include \"pc_profile.h\"\n"
+      ],
+      [
+        19,
+        19,
+        "#ifdef VH_WIDE_VALIDATE\nstatic unsigned short *s_validationTarget;\nstatic int s_validationStride;\n\nvoid PC_WideValidateTarget(unsigned short *pixels, int stride) {\n    s_validationTarget = pixels;\n    s_validationStride = stride;\n}\n#endif\n"
       ],
       [
         23,
@@ -198,6 +4546,11 @@
         71,
         73,
         "#ifdef VH_VITA_GPU\nunsigned short (*PC_GpuVramRaw(void))[VRAM_W] { return s_vram; }\n#endif\nunsigned short (*PC_GpuVram(void))[VRAM_W] {\n#ifdef VH_VITA_GPU\n    PC_VitaGpuAccess(NULL, 0);\n#endif\n    return s_vram;\n}\nconst void *PC_GpuVramBytes(size_t *n) { *n = sizeof(s_vram); return PC_GpuVram(); }\n"
+      ],
+      [
+        222,
+        222,
+        "#ifdef VH_WIDE_VALIDATE\n    if (rc->target == 2) {\n        WritePixel(&s_validationTarget[(size_t)y * s_validationStride + x], x, y, c, abr, semiTrans, textured);\n        return;\n    }\n#endif\n"
       ],
       [
         238,
@@ -242,7 +4595,7 @@
       [
         323,
         323,
-        "    static unsigned profileSpans;\n    int sampleX = PC_PROFILE_DETAIL() && !cx->rc->target ?\n                      current_x + (int)(profileSpans++ & 63u) : -1;\n    unsigned short *pixel = cx->rc->target ?\n        s_hires + (size_t)y * VRAM_W * cx->rc->scale + current_x : s_vram[y] + current_x;\n    int dither = cx->rc->dither;\n    unsigned short flat = cx->textured || dither ? 0 : PackColor(cx->r, cx->g, cx->bcol);\n"
+        "    static unsigned profileSpans;\n    int sampleX = PC_PROFILE_DETAIL() && !cx->rc->target ?\n                      current_x + (int)(profileSpans++ & 63u) : -1;\n    unsigned short *pixel =\n#ifdef VH_WIDE_VALIDATE\n        cx->rc->target == 2 ? s_validationTarget + (size_t)y * s_validationStride + current_x :\n#endif\n        cx->rc->target ?\n        s_hires + (size_t)y * VRAM_W * cx->rc->scale + current_x : s_vram[y] + current_x;\n    int dither = cx->rc->dither;\n    unsigned short flat = cx->textured || dither ? 0 : PackColor(cx->r, cx->g, cx->bcol);\n"
       ],
       [
         324,

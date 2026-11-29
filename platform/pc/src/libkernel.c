@@ -430,7 +430,11 @@ struct DIRENTRY *nextfile(struct DIRENTRY *entry) {
 /* PS1 BIOS kanji ROM glyphs (pc_kanji_font.c, generated from PsyQ KROMDAT.BIN by
  * tools/gen_kanji_font.py). 30 bytes per glyph. Size is region-dependent (US: the audited
  * 209-glyph alphanumeric subset; JP: all 3489 charset-2+3 glyphs), hence unsized here. */
+#ifdef VH_RUNTIME_DATA
+extern unsigned char pc_kanji_charset2[];
+#else
 extern const unsigned char pc_kanji_charset2[];
+#endif
 
 /* Map a full-width Shift-JIS code to its glyph index in charset 2. The BIOS packs the charset
  * compacted (undefined codes skipped), so the anchors are recovered empirically (gen_kanji_font.py).

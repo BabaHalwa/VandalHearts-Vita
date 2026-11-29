@@ -138,4 +138,6 @@ int PC_GteZsf4(void);    /* current zsf4 */
  * I/O failure. See docs/pc-port/bootstrap.md, "Writing a setting back to `vandalhearts.ini`". */
 int PC_SaveIniConfig(const char *section, const char *key, const char *value);
 
+void PC_CdMoviePresented(void);
+
 #endif

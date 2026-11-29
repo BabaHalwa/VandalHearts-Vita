@@ -2,6 +2,10 @@
  * (which owns the disc file) and serviced once per VSync. */
 #ifndef PLATFORM_PC_PC_XA_H
 #define PLATFORM_PC_PC_XA_H
+#include <stdint.h>
+
+int64_t PC_XaMoviePositionMs(void);
+unsigned PC_XaUnderruns(void);
 void PC_XaReset(void);                                   /* stop + clear ADPCM history      */
 void PC_XaSetVolume(int left, int right);                /* CD serial volume 0..127/side    */
 int  PC_XaSubmitSector(const unsigned char *raw2352, int wantFile, int wantChan);

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "pc_profile.h"
+#include "pc_xa.h"
 #if defined(__APPLE__)
 #include <OpenAL/al.h>
 #include <OpenAL/alc.h>
@@ -35,6 +36,10 @@ static int    s_bufFreeCount = 0;
 static int    s_alReady = 0;
 static float  s_gain = 0.8f;    /* default until the game sets serial volume (SsSetSerialVol) */
 static int    s_streaming = 0;
+static unsigned s_queueHead, s_queueTail, s_underruns;
+static unsigned s_samples[XA_NUM_BUFFERS];
+static uint64_t s_retiredSamples;
+static int s_playing;
 
 static int clamp16(int v) { return v < -32768 ? -32768 : (v > 32767 ? 32767 : v); }
 
@@ -112,7 +117,11 @@ static void XaRecycle(void) {
     if (!s_alReady) return;
     ALint state = 0;
     alGetSourcei(s_source, AL_SOURCE_STATE, &state);
-    if (state != AL_PLAYING) return;
+    if (state != AL_PLAYING) {
+        if (s_playing && s_streaming) s_underruns++;
+        s_playing = 0;
+        return;
+    }
     ALint processed = 0;
     alGetSourcei(s_source, AL_BUFFERS_PROCESSED, &processed);
     int space = XA_NUM_BUFFERS - s_bufFreeCount;
@@ -120,6 +129,10 @@ static void XaRecycle(void) {
     if (processed > 0) {
         alSourceUnqueueBuffers(s_source, processed, s_bufFree + s_bufFreeCount);
         s_bufFreeCount += processed;
+        while (processed-- > 0) {
+            s_retiredSamples += s_samples[s_queueHead];
+            s_queueHead = (s_queueHead + 1) % XA_NUM_BUFFERS;
+        }
     }
 }
 
@@ -140,6 +153,9 @@ void PC_XaReset(void) {
     }
     s_prev1[0] = s_prev1[1] = s_prev2[0] = s_prev2[1] = 0;
     s_streaming = 0;
+    s_queueHead = s_queueTail = s_underruns = 0;
+    s_retiredSamples = 0;
+    s_playing = 0;
 }
 
 void PC_XaSetVolume(int left, int right) {
@@ -181,6 +197,8 @@ int PC_XaSubmitSector(const u8 *raw, int wantFile, int wantChan) {
     alSourceQueueBuffers(s_source, 1, &buf);
     PC_PROFILE_END(PCP_XA_QUEUE, timer);
     s_streaming = 1;
+    s_samples[s_queueTail] = frames * (37800 / rate);
+    s_queueTail = (s_queueTail + 1) % XA_NUM_BUFFERS;
     return 1;
 }
 
@@ -209,6 +227,15 @@ int PC_XaSourceState(void) {
     return st == AL_PLAYING ? 1 : (st == AL_PAUSED ? 2 : 0);
 }
 
+unsigned PC_XaUnderruns(void) { return s_underruns; }
+
+int64_t PC_XaMoviePositionMs(void) {
+    if (s_underruns || PC_XaSourceState() != 1) return -1;
+    ALfloat offset = 0;
+    alGetSourcef(s_source, AL_SEC_OFFSET, &offset);
+    return (int64_t)(s_retiredSamples * 1000 / 37800) + (int64_t)(offset * 1000.0f);
+}
+
 /* VSync-driven service: recycle finished buffers and keep the source playing.
  * The source drops to AL_STOPPED whenever the queue drains (a finite stream ending, or a brief
  * feed gap); re-issuing alSourcePlay once buffers are queued again resumes it. */
@@ -225,6 +252,7 @@ void PC_XaService(void) {
     alGetSourcei(s_source, AL_SOURCE_STATE, &state);
     if (queued > 0 && state != AL_PLAYING) {
         alSourcePlay(s_source);                    /* (re)start after a fill / underrun    */
+        s_playing = 1;
     }
     PC_PROFILE_END(PCP_XA_QUEUE, timer);
 }

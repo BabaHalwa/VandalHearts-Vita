@@ -1,0 +1,9 @@
+Vandal Hearts Vita v0.1.0-beta - locally assembled test build
+
+This playable build is for local use with your own USA disc image and
+source and font inputs. It embeds game-derived and BIOS-derived material.
+The included GPL notice covers the port work described by NOTICE.
+The build does not grant redistribution rights for the game or BIOS data.
+
+Source-kit project and local build instructions
+https://github.com/BabaHalwa/VandalHearts-Vita

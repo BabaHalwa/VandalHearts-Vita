@@ -24,9 +24,6 @@ separate_arguments(VH_SAN_LIST NATIVE_COMMAND "${VH_SANITIZE}")
 set(PC_DIR       ${CMAKE_CURRENT_SOURCE_DIR})
 set(PROJECT_ROOT ${PC_DIR}/../..)
 set(SRC_DIR      ${PROJECT_ROOT}/src)
-if(NOT EXISTS "${SRC_DIR}/core/main.c")
-    message(FATAL_ERROR "Prepare a local build with tools/build_local.py. See the distribution README.")
-endif()
 
 # ---- REGION (mirrors the Makefile) ------------------------------------------------------------
 # VH_REGION=us|jp selects the game-code tree; VH_UNIFIED_CORE=ON compiles this core for the
@@ -34,7 +31,27 @@ endif()
 set(VH_REGION "us" CACHE STRING "Game region core: us or jp")
 option(VH_UNIFIED_CORE "Compile for the unified binary (VH_UNIFIED: explicit bootstrap)" OFF)
 option(VH_BLOB "Produce the prefix-renamed core_<region>.o instead of an executable" OFF)
+option(VH_RUNTIME_DATA "Load original USA data and glyphs at startup" OFF)
+option(VH_RUNTIME_FINAL_DATA "Load audited source-defined retail tables at startup" OFF)
+option(VH_VITA_PUBLIC_BETA "Prepare the standalone v0.1.0-beta candidate" OFF)
+if(VH_VITA_PUBLIC_BETA)
+    set(VH_RUNTIME_DATA ON)
+    set(VH_RUNTIME_FINAL_DATA ON)
+    add_compile_definitions(VH_VITA_PUBLIC_BETA)
+endif()
 set(VH_UNIFIED_CORES "" CACHE STRING "Final unified link: semicolon list of core_us.o;core_jp.o")
+if(VH_RUNTIME_DATA)
+    if(NOT VH_REGION STREQUAL "us" OR VH_UNIFIED_CORE OR VH_BLOB OR VH_UNIFIED_CORES)
+        message(FATAL_ERROR "Runtime game data requires the standalone USA core")
+    endif()
+    add_compile_definitions(VH_RUNTIME_DATA)
+endif()
+if(VH_RUNTIME_FINAL_DATA)
+    if(NOT VH_RUNTIME_DATA OR WIN32 OR APPLE)
+        message(FATAL_ERROR "Final runtime data requires the USA runtime-data build and ELF")
+    endif()
+    add_compile_definitions(VH_RUNTIME_FINAL_DATA)
+endif()
 if(VITA AND (NOT VH_REGION STREQUAL "us" OR VH_UNIFIED_CORE OR VH_BLOB OR VH_UNIFIED_CORES))
     message(FATAL_ERROR "The Vita target supports the standalone US core")
 endif()
@@ -95,7 +112,33 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)   # data-file + data-segme
 if(VITA)
     include("${VITASDK}/share/vita.cmake")
     option(VH_VITAGL "Use vitaGL primitive rendering" OFF)
+    option(VH_VITA_RELEASE "Build the locally assembled Vita beta" OFF)
+    if(VH_RUNTIME_DATA)
+        set(VH_VITA_RELEASE ON)
+    endif()
+    if(VH_VITA_RELEASE)
+        set(VH_VITA_DIAGNOSTICS ON)
+        set(VH_VITA_HIRES_FAST ON)
+        set(VH_VITA_WIDESCREEN ON)
+        add_compile_definitions(VH_VITA_RELEASE)
+    endif()
     option(VH_VITA_DIAGNOSTICS "Enable GXM hardware diagnostics by default" OFF)
+    option(VH_VITA_HIRES_FAST "Build the experimental 2x GXM Fast renderer" OFF)
+    option(VH_VITA_MULTICORE "Build the experimental Vita SPU worker candidate" OFF)
+    option(VH_VITA_MULTICORE_V2 "Build the independent Vita multicore V2 candidate" OFF)
+    option(VH_VITA_WIDESCREEN "Build the optimized Vita widescreen renderer" OFF)
+    if(VH_VITA_WIDESCREEN)
+        set(VH_VITA_MULTICORE_V2 ON)
+    endif()
+    if(VH_VITA_MULTICORE_V2)
+        set(VH_VITA_MULTICORE ON)
+    endif()
+    if(VH_VITA_MULTICORE AND NOT VH_VITA_HIRES_FAST)
+        message(FATAL_ERROR "VH_VITA_MULTICORE requires VH_VITA_HIRES_FAST")
+    endif()
+    if(VH_VITA_HIRES_FAST AND (NOT VH_VITA_DIAGNOSTICS OR VH_VITAGL))
+        message(FATAL_ERROR "VH_VITA_HIRES_FAST requires direct GXM diagnostics")
+    endif()
     if(VH_VITA_DIAGNOSTICS AND VH_VITAGL)
         message(FATAL_ERROR "The diagnostics candidate uses direct GXM")
     endif()
@@ -107,6 +150,27 @@ if(VITA)
         add_compile_definitions(VH_VITA_DIAGNOSTICS VH_VITA_PLAYABLE_UV VH_VITA_FAST_GAMEPLAY)
         set(VH_PACKAGE VandalHearts-GXM-Fast)
         set(VH_TITLE_ID VHRT00019)
+        if(VH_VITA_HIRES_FAST)
+            add_compile_definitions(VH_VITA_HIRES_FAST)
+            set(VH_PACKAGE VandalHearts-GXM-HiRes)
+            set(VH_TITLE_ID VHRT00020)
+            string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--wrap=sceGxmSetVertexStream")
+        endif()
+        if(VH_VITA_MULTICORE)
+            add_compile_definitions(VH_SPU_ASYNC VH_XA_PREFETCH_WORKER)
+            set(VH_PACKAGE VandalHearts-GXM-Multicore)
+            set(VH_TITLE_ID VHRT00021)
+        endif()
+        if(VH_VITA_MULTICORE_V2)
+            add_compile_definitions(VH_MULTICORE_V2)
+            set(VH_PACKAGE VandalHearts-GXM-Multicore-V2)
+            set(VH_TITLE_ID VHRT00022)
+        endif()
+        if(VH_VITA_WIDESCREEN)
+            add_compile_definitions(VH_VITA_WIDESCREEN)
+            set(VH_PACKAGE VandalHearts-GXM-FMV-Fix)
+            set(VH_TITLE_ID VHRT00032)
+        endif()
         option(VH_VITA_FAST_SPU "Use equivalent fast SPU interpolation and reverb arithmetic" ON)
         if(VH_VITA_FAST_SPU)
             add_compile_definitions(VH_VITA_FAST_SPU)
@@ -115,7 +179,25 @@ if(VITA)
         set(VH_PACKAGE VandalHearts-GXM-Next)
         set(VH_TITLE_ID VHRT00006)
     endif()
-    add_compile_definitions(VH_PACKAGE_NAME="${VH_PACKAGE}")
+    if(VH_VITA_RELEASE)
+        set(VH_PACKAGE VandalHearts)
+        if(VH_RUNTIME_FINAL_DATA)
+            set(VH_TITLE_ID VHRT00035)
+            if(VH_VITA_PUBLIC_BETA)
+                add_compile_definitions(VH_PACKAGE_NAME="VandalHearts-Public-Beta")
+            else()
+                add_compile_definitions(VH_PACKAGE_NAME="VandalHearts-Distribution-Final")
+            endif()
+        elseif(VH_RUNTIME_DATA)
+            set(VH_TITLE_ID VHRT00034)
+            add_compile_definitions(VH_PACKAGE_NAME="VandalHearts-Distribution")
+        else()
+            set(VH_TITLE_ID VHRT00033)
+            add_compile_definitions(VH_PACKAGE_NAME="VandalHearts-Beta")
+        endif()
+    else()
+        add_compile_definitions(VH_PACKAGE_NAME="${VH_PACKAGE}")
+    endif()
     if(NOT VH_VITAGL)
     string(APPEND CMAKE_EXE_LINKER_FLAGS
         " -Wl,--wrap=sceGxmCreateContext,--wrap=sceGxmColorSurfaceInit"
@@ -134,6 +216,9 @@ if(VITA)
     if(VH_VITA_DIAGNOSTICS)
         list(APPEND VITA_SYSTEM_LIBS SceAvPlayer_stub)
         add_compile_definitions(VH_VITA_H264)
+    endif()
+    if(VH_VITA_HIRES_FAST)
+        list(APPEND VITA_SYSTEM_LIBS SceSysmem_stub)
     endif()
     if(VH_VITAGL)
         list(PREPEND VITA_SYSTEM_LIBS vitaGL vitashark SceShaccCgExt taihen_stub mathneon stdc++ SceKernelDmacMgr_stub)
@@ -158,6 +243,9 @@ endif()
 # invocation, on every platform, so it is the single source of truth for a real, region-matching
 # PS-X EXE. PSX_VALIDATION_DEP just names the exe file so the DEPENDS lists below stay unchanged.
 set(PSX_VALIDATION_DEP ${VH_PSX_EXE})
+if(VH_RUNTIME_DATA)
+    unset(PSX_VALIDATION_DEP)
+endif()
 if(APPLE)
     # The data generator links outside CMake targets and needs a concrete SDL library path.
     find_library(SDL2_GEN_LIB NAMES SDL2 SDL2-2.0 REQUIRED)
@@ -215,6 +303,7 @@ set(PSX_INCLUDE_OUTPUTS
     ${GEN_ASSET_DIR}/assets/801009bc.inc
     ${GEN_ASSET_DIR}/assets/80100e9c.inc
     ${GEN_ASSET_DIR}/assets/801012e4.inc)
+if(NOT VH_RUNTIME_DATA)
 add_custom_command(
     OUTPUT ${PSX_INCLUDE_OUTPUTS}
     COMMAND ${Python3_EXECUTABLE} ${PC_DIR}/tools/gen_psx_includes.py
@@ -223,6 +312,7 @@ add_custom_command(
     COMMENT "Generating build-local PS-X include assets"
     VERBATIM)
 add_custom_target(vh_generated_assets DEPENDS ${PSX_INCLUDE_OUTPUTS})
+endif()
 if(APPLE)
     execute_process(
         COMMAND ${Python3_EXECUTABLE} ${PC_DIR}/tools/gen_apple_forward_decls.py
@@ -232,6 +322,9 @@ endif()
 
 # Backend + hand-written data files, grouped by their Makefile compile profile.
 set(BACKEND_PLAIN   pc_lang pc_lang_list pc_lang_font libcd libspu libkernel libgpu pc_raster pc_gpu_trace pc_hdpack libsn pc_bootstrap pc_xa pc_spu pc_mdec pc_kanji_font pc_overlay pc_saves pc_movie_subs pc_hdvideo)
+if(VH_VITA_RELEASE)
+    list(APPEND BACKEND_PLAIN pc_release_settings)
+endif()
 if(VH_REGION STREQUAL "jp")
     # Langpack is US-only by design; the JP core links the documented no-pack stubs instead.
     list(REMOVE_ITEM BACKEND_PLAIN pc_lang pc_lang_font)
@@ -239,6 +332,12 @@ if(VH_REGION STREQUAL "jp")
 endif()
 set(DATA_PERM       pc_battle_data pc_unit_anim_data pc_sprite_box_quads pc_event_anim_data pc_evt_entities)
 set(DATA_PLAIN      pc_spell_descriptions pc_item_descriptions pc_string_table)
+if(VH_RUNTIME_DATA)
+    list(REMOVE_ITEM BACKEND_PLAIN pc_kanji_font)
+    list(APPEND BACKEND_PLAIN pc_retail pc_retail_tables)
+    set(DATA_PERM "")
+    set(DATA_PLAIN "")
+endif()
 
 # Warning policy (mirrors the Makefile's GAME_WARN/PORT_WARN -- see the comment there): the decompiled
 # game source gets its known-benign 1996-C warning classes silenced; PORT code compiles -Wall -Wextra
@@ -258,11 +357,15 @@ endif()
 # GENERATED game/BIOS-derived data files (gitignored): reconstruct copyrighted content (Konami UI
 # text, PS1 BIOS kanji glyphs) from the user's own byte-exact executable + PsyQ KROMDAT.BIN, so
 # the source tree ships none of it. Mirrors the Makefile's gen rules.
-set(GENERATED_DATA_C pc_kanji_font pc_spell_descriptions pc_item_descriptions pc_evt_entities
-    pc_string_table pc_battle_data pc_unit_anim_data pc_sprite_box_quads pc_event_anim_data)
-execute_process(
-    COMMAND ${Python3_EXECUTABLE} ${PC_DIR}/tools/validate_psx_exe.py ${VH_PSX_EXE}
-    COMMAND_ERROR_IS_FATAL ANY)
+set(GENERATED_DATA_C pc_kanji_font pc_spell_descriptions pc_item_descriptions pc_evt_entities pc_string_table)
+if(VH_REGION STREQUAL "jp" OR VH_VITA_RELEASE)
+    # The JP core regenerates ALL reconstructions from SLPM_860.07 (the src/ copies are the US
+    # originals). The Vita source kit likewise regenerates the USA tables.
+    list(APPEND GENERATED_DATA_C pc_battle_data pc_unit_anim_data pc_sprite_box_quads pc_event_anim_data)
+endif()
+if(VH_RUNTIME_DATA)
+    set(GENERATED_DATA_C "")
+endif()
 foreach(_g ${GENERATED_DATA_C})
     string(REPLACE "pc_" "" _base "${_g}")   # gen_<base>.py, e.g. pc_string_table -> gen_string_table.py
     set(_generated_source ${GEN_DATA_DIR}/${_g}.c)
@@ -274,7 +377,6 @@ foreach(_g ${GENERATED_DATA_C})
                 "VH_REGION=${VH_REGION}" "VH_GAME_ROOT=${GAME_ROOT}"
                 ${Python3_EXECUTABLE} ${PC_DIR}/tools/gen_${_base}.py
         DEPENDS ${PC_DIR}/tools/gen_${_base}.py ${PSX_VALIDATION_DEP} ${VH_KROM_SOURCE}
-                ${GAME_ROOT}/symbol_addrs.txt
         WORKING_DIRECTORY ${PC_DIR}
         COMMENT "Generating build-local ${_g}.c (from the byte-exact binary / PsyQ KROMDAT)"
         VERBATIM)
@@ -293,6 +395,9 @@ endfunction()
 set(ALL_OBJ_SRCS ${GAME_SRCS})
 if(VITA)
     list(APPEND BACKEND_PLAIN pc_vita_gpu pc_vita_log)
+    if(VH_VITA_MULTICORE)
+        list(APPEND BACKEND_PLAIN pc_xa_prefetch)
+    endif()
     if(VH_VITA_DIAGNOSTICS)
         list(APPEND BACKEND_PLAIN pc_vita_video)
     endif()
@@ -309,7 +414,7 @@ endforeach()
 # An OBJECT library so the generator can be handed the real object paths ($<TARGET_OBJECTS:...>);
 # CMake's object layout does not match the Makefile glob the generator used to assume.
 add_library(vh_objs OBJECT ${ALL_OBJ_SRCS})
-if(NOT VH_REGION STREQUAL "jp")   # the 3 generated US incs; jp resolves everything from jp/assets
+if(NOT VH_REGION STREQUAL "jp" AND NOT VH_RUNTIME_DATA)
     add_dependencies(vh_objs vh_generated_assets)
 endif()
 # Region identity for every port TU (mirrors the Makefile's PORT_WARN += REGION_DEF), plus the
@@ -406,6 +511,9 @@ set_source_files_properties(${PC_DIR}/src/pc_overlay.c PROPERTIES
     COMPILE_DEFINITIONS "PERMUTER"
     COMPILE_OPTIONS "-std=gnu89"
     INCLUDE_DIRECTORIES "${STAGE_DIR};${PC_DIR}/include")
+if(VH_RUNTIME_DATA)
+    set_source_files_properties(${PC_DIR}/src/pc_retail_tables.c PROPERTIES COMPILE_DEFINITIONS PERMUTER)
+endif()
 
 # -- warning policy on PORT code (the stems the Makefile treats as backend) -----------------------
 # MUST come after every set_source_files_properties above: that call OVERWRITES COMPILE_OPTIONS,
@@ -414,7 +522,7 @@ foreach(_b ${BACKEND_PLAIN} libetc pc_diag pc_battle_speed libsnd libgte pc_gpu_
     vh_source_path(_port_source "${_b}")
     set_property(SOURCE ${_port_source} APPEND PROPERTY COMPILE_OPTIONS "${PORT_WARN}")
 endforeach()
-foreach(_b libetc libsnd pc_balance pc_overlay pc_diag)   # compile through staged game headers -> game csqrt(int) decl
+foreach(_b libetc libsnd pc_balance pc_overlay pc_diag pc_retail_tables)   # staged game headers -> game csqrt(int) decl
     set_property(SOURCE ${PC_DIR}/src/${_b}.c APPEND PROPERTY COMPILE_OPTIONS "-fno-builtin-csqrt")
 endforeach()
 if(VITA)
@@ -502,6 +610,9 @@ set(GEN_ENV
     "VH_GAME_ROOT=${GAME_ROOT}"
     "VH_PSX_BASENAME=${PSX_BASENAME}"
     "VH_LINK_LIBS=${_GEN_MINGW_SEARCH} ${_GEN_SDL_LIB} ${_GEN_AL_LIB} ${_GEN_GL_LIB} -lm ${_GEN_WEBP_LIB} ${_GEN_AV_LIBS}")
+if(VH_RUNTIME_DATA)
+    list(APPEND GEN_ENV "VH_RUNTIME_DATA=1")
+endif()
 if(VITA)
     string(TOUPPER "${CMAKE_BUILD_TYPE}" _VITA_CONFIG)
     list(APPEND GEN_ENV "VH_SIZEOF_NM=${CMAKE_NM}"
@@ -609,9 +720,35 @@ if(VITA)
     endif()
     # Older SDK macros assume a CMake target's filename has no suffix.
     vita_create_self(eboot.bin ${CMAKE_CURRENT_BINARY_DIR}/vandalhearts_pc.elf STRIPPED)
-    vita_create_vpk(${VH_PACKAGE}.vpk ${VH_TITLE_ID} eboot.bin
-        NAME "${VH_PACKAGE}" VERSION "01.00"
-        FILE ${PC_DIR}/vandalhearts.ini vandalhearts.ini)
+    if(VH_VITA_RELEASE)
+        set(assets "${CMAKE_CURRENT_BINARY_DIR}/beta-livearea")
+        configure_file("${PC_DIR}/packaging/vita-beta/vandalhearts-defaults.ini"
+                       "${CMAKE_CURRENT_BINARY_DIR}/vandalhearts-beta-defaults.ini" COPYONLY)
+        file(MAKE_DIRECTORY "${assets}")
+        execute_process(COMMAND ${Python3_EXECUTABLE} "${PC_DIR}/tools/vita_beta_assets.py" "${assets}"
+                        RESULT_VARIABLE beta_assets)
+        if(NOT beta_assets EQUAL 0)
+            message(FATAL_ERROR "Could not generate beta LiveArea placeholders")
+        endif()
+        set(local_notice ${PC_DIR}/vita-beta-notice.txt)
+        if(VH_RUNTIME_DATA)
+            set(local_notice ${PC_DIR}/vita-distribution-notice.txt)
+        endif()
+        vita_create_vpk(${VH_PACKAGE}.vpk ${VH_TITLE_ID} eboot.bin
+            NAME "Vandal Hearts" VERSION "00.10"
+            FILE ${assets}/icon0.png sce_sys/icon0.png
+            FILE ${assets}/bg.png sce_sys/livearea/contents/bg.png
+            FILE ${assets}/startup.png sce_sys/livearea/contents/startup.png
+            FILE ${assets}/template.xml sce_sys/livearea/contents/template.xml
+            FILE ${PROJECT_ROOT}/LICENSE LICENSE.txt
+            FILE ${PROJECT_ROOT}/NOTICE NOTICE.txt
+            FILE ${PROJECT_ROOT}/CREDITS CREDITS.txt
+            FILE ${local_notice} BETA.txt)
+    else()
+        vita_create_vpk(${VH_PACKAGE}.vpk ${VH_TITLE_ID} eboot.bin
+            NAME "${VH_PACKAGE}" VERSION "01.00"
+            FILE ${PC_DIR}/vandalhearts.ini vandalhearts.ini)
+    endif()
 else()
     target_link_libraries(vandalhearts_pc PRIVATE SDL2::SDL2 ${OPENAL_LIB} m Threads::Threads)
     if(NOT APPLE)

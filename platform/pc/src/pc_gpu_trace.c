@@ -407,6 +407,13 @@ int PC_GpuReplayTrace(const char *path) {
     int smoke = 0, uvProbe = 0, uvProbeMismatch = 0;
     SmokeScan *pixelScan = NULL;
     if (s_benchMode) {
+#ifdef VH_VITA_HIRES_FAST
+        PC_LOG("[bench-hires] requestedScale=%d activeScale=%d\n", g_vitaGxmScale, PC_VitaGpuActiveScale());
+        if (g_vitaGxmScale != PC_VitaGpuActiveScale()) {
+            failure = "requested GXM resolution unavailable; see startup self-test";
+            goto done;
+        }
+#endif
         const char *check = getenv("VH_GPU_BENCH_CHECK");
         const char *smokeSetting = getenv("VH_GPU_BENCH_SMOKE");
         smoke = smokeSetting && !strcmp(smokeSetting, "1");
@@ -463,7 +470,12 @@ int PC_GpuReplayTrace(const char *path) {
     while (frame < last) {
 #if defined(__vita__) && defined(VH_VITA_DIAGNOSTICS)
         if (s_benchMode && !pending) PC_VitaGpuBenchDraw(frame + 1, tick);
-        if (s_benchMode && frame + 1 == first && !pending) PC_VitaGpuBenchReset();
+        if (s_benchMode && frame + 1 == first && !pending) {
+            PC_VitaGpuBenchReset();
+#ifdef VH_MULTICORE_V2
+            PC_VitaRenderWorkerReport(0);
+#endif
+        }
         if (samples && frame + 1 == first && !input.memoryOnly) {
             enum { LIMIT = 16 * 1024 * 1024 };
             input.preloaded = malloc(LIMIT);
@@ -653,8 +665,9 @@ done:
         if (!failure && status) failure = "benchmark hash or snapshot output failed";
         if (!failure && uvProbeMismatch) failure = "focused UV probe full VRAM reference mismatch";
         if (!failure && complete != last) failure = "selected draw range did not complete";
-        if (!failure && TrcHardwareReplay() && !PC_VitaGpuBenchHasBlendDraws())
-            failure = "measured range contains no successful hardware blend submissions";
+        if (!failure && TrcHardwareReplay() && !PC_VitaGpuBenchHasBlendDraws() &&
+            !PC_VitaGpuBenchHasDensePatches())
+            failure = "measured range contains no blend submissions or dense patches";
         uint64_t drain = 0;
         if (!failure) {
             uint64_t start = PC_ProfileNow();
@@ -665,7 +678,12 @@ done:
             if (PC_VitaGpuBenchFailed()) failure = "hardware renderer failed during final drain";
             else if (clocksChanged) failure = "clock frequencies changed during measurement";
         }
-        if (complete >= first || frame >= first) PC_VitaGpuBenchReport();
+        if (complete >= first || frame >= first) {
+            PC_VitaGpuBenchReport();
+#ifdef VH_MULTICORE_V2
+            PC_VitaRenderWorkerReport(1);
+#endif
+        }
         if (!failure) {
             PC_LOG("[bench-replay] loads=%u loadPayloadBytes=%llu moves=%u clears=%u drawEnvs=%u "
                    "setupUs=%llu presentUs=%llu preloadConsumed=%u/%u\n",

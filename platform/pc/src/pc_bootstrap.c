@@ -4,15 +4,22 @@
 #define _GNU_SOURCE           /* REG_EIP/REG_EAX greg indices in <ucontext.h> (see NULL-read fixup) */
 #include "pc_vita_log.h"
 #include "pc_gpu_internal.h"
+#ifdef VH_RUNTIME_DATA
+#include "pc_retail.h"
+#include <SDL2/SDL.h>
+#endif
 #include <stdio.h>
+#ifdef VH_VITA_RELEASE
+#include "pc_release_settings.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 #include <stdint.h>
+#include <errno.h>
 #include <dirent.h>           /* opendir/readdir -- disc-image auto-detect (portable; MinGW provides it) */
 
 #if defined(__vita__)
-#include <errno.h>
 #include <psp2/io/fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -261,8 +268,7 @@ void PC_LoadIniConfig(void) {
 #ifdef __vita__
     if (!f && errno == ENOENT) f = fopen("app0:/vandalhearts.ini", "r");
 #endif
-    if (!f) return;
-    while (fgets(line, sizeof(line), f)) {
+    while (f && fgets(line, sizeof(line), f)) {
         char *p = line, *eq, *key, *val, *end;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == ';' || *p == '#' || *p == '[' || *p == '\0' || *p == '\n' || *p == '\r') continue;
@@ -284,10 +290,21 @@ void PC_LoadIniConfig(void) {
         while (end > val && (end[-1]=='\n'||end[-1]=='\r'||end[-1]==' '||end[-1]=='\t')) *--end = '\0';
         if (strncmp(key, "VH_", 3) != 0) continue;   /* only our own keys */
         if (*val == '\0' || getenv(key) != NULL) continue;  /* env var wins; skip empty */
+#ifdef VH_VITA_RELEASE
+        if (!PC_ReleaseSettingParse(key, val)) {
+            PC_LOG("PC_Config: invalid value for %s; using default\n", key);
+            continue;
+        }
+#endif
         PC_Setenv(key, val);
+#ifndef VH_VITA_RELEASE
         fprintf(stderr, "PC_Config: %s=%s (from vandalhearts.ini)\n", key, val);
+#endif
     }
-    fclose(f);
+    if (f) fclose(f);
+#ifdef VH_VITA_RELEASE
+    PC_ReleaseSettingBoot();
+#endif
 }
 
 /* Does `line` set (or comment out) `key`? Matches "KEY=", ";KEY=", "# KEY =": an optional leading
@@ -424,6 +441,48 @@ int PC_SaveIniConfig(const char *section, const char *key, const char *value) {
 #endif
     return 1;
 }
+
+#ifdef VH_VITA_RELEASE
+int PC_ReleaseSaveBatch(const char *const *keys, const char *const *values, int count) {
+    char dir[PATH_MAX], path[PATH_MAX + 32], tmp[PATH_MAX + 40], line[512];
+    if (count <= 0 || count > 64 || !PC_GetDeployDir(dir, sizeof(dir))) return 0;
+    snprintf(path, sizeof(path), "%s/vandalhearts.ini", dir);
+    snprintf(tmp, sizeof(tmp), "%s/vandalhearts.ini.tmp", dir);
+    FILE *in = fopen(path, "r");
+    if (!in && errno != ENOENT) return 0;
+    FILE *out = fopen(tmp, "w");
+    if (!out) { if (in) fclose(in); return 0; }
+    int written[64] = {0}, partial = 0;
+    while (in && fgets(line, sizeof(line), in)) {
+        int i = 0;
+        const char *comment = NULL;
+        if (!partial && (strchr(line, '\n') || feof(in))) {
+            for (; i < count; ++i)
+                if (PC_IniLineIsKey(line, keys[i], &comment)) break;
+        } else i = count;
+        partial = !strchr(line, '\n');
+        if (i == count) fputs(line, out);
+        else if (!written[i]++) PC_IniWriteKeyLine(out, keys[i], values[i], comment);
+    }
+    int ok = !in || !ferror(in);
+    if (in) fclose(in);
+    int added = 0;
+    for (int i = 0; i < count; ++i) {
+        if (written[i]) continue;
+        if (!added++) fprintf(out, "\n[settings]\n");
+        PC_IniWriteKeyLine(out, keys[i], values[i], NULL);
+    }
+    ok = ok && !ferror(out) && fflush(out) == 0 && fsync(fileno(out)) == 0;
+    if (fclose(out)) ok = 0;
+#ifdef __vita__
+    if (ok && PC_VitaReplaceFile(tmp, path)) return 1;
+#else
+    if (ok && rename(tmp, path) == 0) return 1;
+#endif
+    remove(tmp);
+    return 0;
+}
+#endif
 
 #ifndef __vita__
 /* Case-insensitive ".bin" suffix test (no strcasecmp dependency -- MinGW spells it _stricmp). */
@@ -888,6 +947,35 @@ void PC_FatalDiscError(const char *title, const char *body, const char *path) { 
 /* The per-region bootstrap tail: everything after config/arena -- replay hook, rodata remap, signal
  * handlers, disc mount + guards, window init. Single-region builds run it from the constructor
  * below with path discovery; the unified pc_region_main.c passes an already-classified path. */
+#ifdef VH_RUNTIME_DATA
+static void RetailSetupProgress(const char *stage, unsigned percent) {
+#ifdef __vita__
+    char line[48];
+    snprintf(line, sizeof(line), "%u%%  %s", percent, stage);
+    SDL_PumpEvents();
+    PC_GpuBenchmarkPresent("VANDAL HEARTS - GAME DATA SETUP", line);
+#else
+    (void)stage;
+    (void)percent;
+#endif
+}
+#ifdef VH_VITA_PUBLIC_BETA
+static const char *PrepareRetailGame(const char *discPath) {
+    char dataDir[PATH_MAX];
+    RetailSetupProgress("CHECKING GAME FILES", 0);
+    if (!PC_CdMount(discPath)) return "The disc image was not found or could not be opened. Copy the original USA BIN to the disc path below.";
+    long long size = PC_CdImageBytes();
+    if (size <= 0 || size % 2352 != 0)
+        return "The disc image is incomplete or has the wrong file format. Use a complete raw 2352-byte-sector BIN.";
+    if (PC_CdDiscRelease() != VH_DISC_USA || !PC_CdDiscSignatureOk())
+        return "This disc is unsupported or damaged. Use a raw USA (SLUS-00447) disc image.";
+    if (!PC_GetDeployDir(dataDir, sizeof(dataDir)))
+        return "The Vandal Hearts data directory could not be resolved.";
+    return PC_RetailLoad(discPath, dataDir, RetailSetupProgress);
+}
+#endif
+#endif
+
 void PC_BootstrapRegion(const char *discPathArg) {
     PC_ProfileInit();
 #if defined(__vita__) && defined(VH_VITA_DIAGNOSTICS) && !defined(VH_VITA_PLAYABLE_UV)
@@ -940,6 +1028,7 @@ void PC_BootstrapRegion(const char *discPathArg) {
     if (!discPath) discPath = getenv("VH_DISC_IMAGE");
     if (!discPath) discPath = DefaultDiscPath();
 
+#ifndef VH_VITA_PUBLIC_BETA
     if (!PC_CdMount(discPath)) {
 #ifdef __vita__
         PC_FatalDiscError("Vandal Hearts - disc image not found",
@@ -965,7 +1054,7 @@ void PC_BootstrapRegion(const char *discPathArg) {
                 "Re-copy or re-dump your Vandal Hearts disc and try again.", discPath);
         }
     }
-#ifdef __vita__
+#if defined(__vita__) || defined(VH_RUNTIME_DATA)
     if (PC_CdDiscRelease() != VH_DISC_USA)
         PC_FatalDiscError("Vandal Hearts - wrong disc image",
             "Use a raw USA (SLUS-00447) disc image.", discPath);
@@ -1011,6 +1100,7 @@ void PC_BootstrapRegion(const char *discPathArg) {
         }
     }
 
+#endif
     if (!PC_GpuInit(SCREEN_WIDTH, SCREEN_HEIGHT, "Vandal Hearts")) {
 #ifdef __vita__
         PC_FatalDiscError("Vandal Hearts - display initialization failed",
@@ -1036,6 +1126,32 @@ void PC_BootstrapRegion(const char *discPathArg) {
                     SCREEN_WIDTH * isc, SCREEN_HEIGHT * isc, isc);
         fprintf(stderr, ")\n");
     }
+#ifdef VH_RUNTIME_DATA
+    {
+        Uint64 started = SDL_GetPerformanceCounter();
+#ifdef VH_VITA_PUBLIC_BETA
+        const char *error = PrepareRetailGame(discPath);
+        while (error) {
+            PC_LOG("[boot] setup: %s (disc: %s)\n", error, discPath);
+#ifdef __vita__
+            if (!PC_GpuSetupRetry(error, discPath)) exit(0);
+            started = SDL_GetPerformanceCounter();
+            error = PrepareRetailGame(discPath);
+#else
+            PC_FatalDiscError("Vandal Hearts - game data setup failed", error, discPath);
+#endif
+        }
+#else
+        char dataDir[PATH_MAX];
+        const char *error = PC_GetDeployDir(dataDir, sizeof(dataDir))
+            ? PC_RetailLoad(discPath, dataDir, RetailSetupProgress)
+            : "The Vandal Hearts data directory could not be resolved.";
+        if (error) PC_FatalDiscError("Vandal Hearts - game data setup failed", error, discPath);
+#endif
+        PC_LOG("[boot] runtime game data prepared in %.2f ms, no cache written\n",
+               1000.0 * (SDL_GetPerformanceCounter() - started) / SDL_GetPerformanceFrequency());
+    }
+#endif
 #ifdef __vita__
     PC_VitaLogStartAsync();
 #endif
@@ -1063,7 +1179,11 @@ void PC_DebugUiLog(const char *tag, int a, int b, int c, int d, int e, int f, in
 
 /* See pc_platform.h: quiet console by default, VH_VERBOSE=1 turns the per-event chatter back on. */
 int PC_Verbose(void) {
+#ifdef VH_VITA_RELEASE
+    return g_vhReleaseVerbose;
+#else
     static int v = -1;
     if (v < 0) { const char *e = getenv("VH_VERBOSE"); v = (e && atoi(e) != 0) ? 1 : 0; }
     return v;
+#endif
 }

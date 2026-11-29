@@ -15,6 +15,13 @@
 #include "pc_platform.h"
 #include "pc_etc_internal.h"
 #include "pc_profile.h"
+#include "pc_spu_async.h"
+#ifdef VH_MULTICORE_V2
+#include "pc_vita_gpu.h"
+#endif
+#ifdef VH_XA_PREFETCH_WORKER
+#include "pc_xa_prefetch.h"
+#endif
 
 #ifdef VH_FRAME_PROFILE
 #ifdef __vita__
@@ -118,7 +125,8 @@ static void ProfileReport(void) {
         "SPU voices sampled", "SPU interpolation sampled", "SPU reverb sampled",
         "SPU sequencer", "SPU AL queue", "SPU AL buffer", "XA decode", "XA disc I/O",
         "XA AL queue", "XA AL buffer", "XA pump", "GXM seed", "GXM patch", "GXM atlas", "OT decode", "OT staging",
-        "GXM acquire", "GXM queue", "GXM end scene", "GXM finish"
+        "GXM acquire", "GXM queue", "GXM end scene", "GXM finish", "GXM 2x submit", "GXM 2x patch",
+        "OT core incl. HD", "wide pass", "GXM composition queue", "atlas lookup sampled"
     };
     unsigned i;
     double perFrame = s_profileMsPerTick / s_profileWindow.frames;
@@ -139,6 +147,20 @@ static void ProfileReport(void) {
             PC_LOG( " | %s %.2f", names[i], perFrame * s_profileWindow.ticks[i]);
     }
     PC_LOG("\n");
+#ifdef VH_VITA_HIRES_FAST
+    PC_LOG("[hires-profile] ms/tick extra GXM submit=%.2f mapped patch=%.2f (waits in GXM sync)\n",
+           perFrame * s_profileWindow.ticks[PCP_GXM_HIRES], perFrame * s_profileWindow.ticks[PCP_GXM_HIRES_PATCH]);
+#endif
+#ifdef VH_VITA_WIDESCREEN
+    PcProfileTime drawCore = s_profileWindow.ticks[PCP_GXM_DRAW_CORE];
+    PcProfileTime mirror = s_profileWindow.ticks[PCP_GXM_HIRES];
+    PC_LOG("[render-passes] ms/tick nativeOT=%.2f hdReplay=%.2f hdPatchNested=%.2f wing=%.2f composeQueue=%.2f"
+           " (CPU elapsed, GPU sync overlaps)\n",
+           perFrame * (drawCore > mirror ? drawCore - mirror : 0), perFrame * mirror,
+           perFrame * s_profileWindow.ticks[PCP_GXM_HIRES_PATCH],
+           perFrame * s_profileWindow.ticks[PCP_GXM_WIDE],
+           perFrame * s_profileWindow.ticks[PCP_GXM_COMPOSE]);
+#endif
     }
 #ifdef VH_VITA_DIAGNOSTICS
     unsigned n = s_profileWindow.frames;
@@ -158,7 +180,21 @@ static void ProfileReport(void) {
            s_profileWindow.cadenceWorst * s_profileMsPerTick, s_profileWindow.maxLogGap * s_profileMsPerTick,
            (unsigned long long)s_profileWindow.log.open, (unsigned long long)s_profileWindow.log.write,
            (unsigned long long)s_profileWindow.log.close, s_profileWindow.log.flushes);
+    if (g_pcProfile)
+        PC_LOG("[log-cost] records=%u mainFormatUs=%llu mainQueueUs=%llu asyncIoUs=%u\n",
+               s_profileWindow.log.records, (unsigned long long)s_profileWindow.log.format,
+               (unsigned long long)s_profileWindow.log.enqueue, s_profileWindow.log.asyncIo);
     ReportClocks();
+#ifdef VH_SPU_ASYNC
+    PC_MulticoreReport(n, s_profileWindow.frame * perFrame, s_profileWindow.ticks[PCP_GXM_SYNC] * perFrame,
+                       s_profileWindow.ticks[PCP_DELAY] * perFrame);
+#ifdef VH_MULTICORE_V2
+    PC_VitaRenderWorkerReport(1);
+#endif
+#endif
+#ifdef VH_XA_PREFETCH_WORKER
+    PC_XaPrefetchReport();
+#endif
     if (g_pcProfile) PC_LOG("[audio-profile] ms/tick mix=%.2f blocks=%u/%u seq=%.2f spuAL=%.2f"
            " xaDecode=%.2f xaIO=%.2f xaAL=%.2f\n",
            perFrame * s_profileWindow.ticks[PCP_SPU_MIX], s_profileWindow.calls[PCP_SPU_MIX],
@@ -264,7 +300,7 @@ void PC_ProfileFrame(PcProfileTime start, int movie) {
             "avplayer","spuMix","voicesSample","interpSample","reverbSample","spuSeq",
             "spuQueue","spuBuffer","xaDecode","xaIO","xaQueue","xaBuffer","xaPump",
             "seedUpload","patchUpload","atlasFill","otDecode","otStage",
-            "targetAcquire","driverQueue","endScene","gpuFinish"
+            "targetAcquire","driverQueue","endScene","gpuFinish","hiresSubmit","hiresPatch"
         };
         for (unsigned i = PCP_AVPLAYER; i < PCP_COUNT; i++)
             if (s_profileCalls[i]) PC_LOG(" %s=%u/%u", details[i-PCP_AVPLAYER],
@@ -294,6 +330,10 @@ void PC_ProfileFrame(PcProfileTime start, int movie) {
     s_profileWindow.log.write += s_previousLog.write;
     s_profileWindow.log.close += s_previousLog.close;
     s_profileWindow.log.flushes += s_previousLog.flushes;
+    s_profileWindow.log.format += s_previousLog.format;
+    s_profileWindow.log.enqueue += s_previousLog.enqueue;
+    s_profileWindow.log.asyncIo += s_previousLog.asyncIo;
+    s_profileWindow.log.records += s_previousLog.records;
     if (elapsed >= s_profileWindow.worst) {
         s_profileWindow.worst = elapsed;
         s_profileWindow.worstTick = s_profileTick;
@@ -317,7 +357,9 @@ void PC_ProfileFrame(PcProfileTime start, int movie) {
     PcVitaLogStats finished = PC_VitaLogStats();
     s_previousLog = (PcVitaLogStats){finished.open - s_logStart.open,
         finished.write - s_logStart.write, finished.close - s_logStart.close,
-        finished.flushes - s_logStart.flushes};
+        finished.flushes - s_logStart.flushes, finished.format - s_logStart.format,
+        finished.enqueue - s_logStart.enqueue, finished.asyncIo - s_logStart.asyncIo,
+        finished.records - s_logStart.records};
 #endif
 }
 #endif

@@ -44,6 +44,7 @@ PSX_BASENAME = os.environ.get('VH_PSX_BASENAME', 'SLUS_004.47')
 ELF = os.path.join(PROJECT_ROOT, 'build', PSX_BASENAME + '.elf')
 PSX_EXE = os.environ.get('VH_PSX_EXE', os.path.join(PROJECT_ROOT, PSX_BASENAME))
 SYMBOL_ADDRS = os.path.join(PROJECT_ROOT, 'symbol_addrs.txt')
+RUNTIME_DATA = os.environ.get('VH_RUNTIME_DATA') == '1'
 
 # Known retail md5 of each region's byte-exact PS-X EXE (the same targets `make check` proves).
 # ValidatePsxExe below uses this to catch a wrong-region or truncated executable before anything
@@ -432,6 +433,9 @@ DATA_IMAGE = ELF
 
 def load_sections():
     global SECTIONS, DATA_IMAGE
+    if RUNTIME_DATA:
+        SECTIONS = [(0x80010000, 0x800, 0x1e7000)]
+        return
     readelf = os.environ.get('VH_READELF', 'mipsel-linux-gnu-readelf')
     if os.path.exists(ELF) and shutil.which(readelf):
         out = sh([readelf, '-S', ELF]).stdout
@@ -467,7 +471,7 @@ def load_vram_addrs():
         if m:
             addrs[m.group(1)] = int(m.group(2), 16)
     nm = os.environ.get('VH_NM', 'mipsel-linux-gnu-nm')
-    if os.path.exists(ELF) and shutil.which(nm):
+    if not RUNTIME_DATA and os.path.exists(ELF) and shutil.which(nm):
         nm_out = sh([nm, ELF]).stdout
         for line in nm_out.splitlines():
             parts = line.split()
@@ -485,8 +489,12 @@ def load_vram_addrs():
 def generate(results, sizes, unresolved_by_probe):
     vram_addrs = load_vram_addrs()
     load_sections()
-    with open(DATA_IMAGE, 'rb') as f:
-        elf_bytes = f.read()
+    if RUNTIME_DATA:
+        image_size = SECTIONS[0][1] + SECTIONS[0][2]
+    else:
+        with open(DATA_IMAGE, 'rb') as f:
+            elf_bytes = f.read()
+        image_size = len(elf_bytes)
 
     headers = sorted(f for f in os.listdir(STAGE_DIR) if f.endswith('.h') and f != 'pc_forward_decls.h')
     out = [
@@ -498,6 +506,8 @@ def generate(results, sizes, unresolved_by_probe):
     out += [f'#include "{h}"' for h in headers]
     out.append('#include "PsyQ/kernel.h" /* struct DIRENTRY -- only ever included by src/core/card.c, not by any header */')
     out.append(LOCAL_TYPEDEFS)
+    if RUNTIME_DATA:
+        out.append('#include "pc_retail.h"')
 
     stats = {'safe_extracted': 0, 'safe_unresolved': 0, 'flagged': 0}
     emitted_decls = set()
@@ -535,8 +545,7 @@ def generate(results, sizes, unresolved_by_probe):
             out.append(f'/* ^ {s}: no VRAM/file-offset resolvable -- zero-initialized, not extracted */')
             stats['safe_unresolved'] += 1
             continue
-        raw = elf_bytes[off:off + size]
-        if len(raw) != size:
+        if off + size > image_size:
             if decl not in emitted_decls:
                 out.append(def_decl)
                 emitted_decls.add(decl)
@@ -548,11 +557,16 @@ def generate(results, sizes, unresolved_by_probe):
             emitted_decls.add(decl)
         else:
             out.append(f'/* (declaration for {s} shares a line with another already-emitted symbol) */')
-        arr = f'_init_bytes_{s}'
-        out.append(f'static const unsigned char {arr}[{size}] = {{{",".join(str(b) for b in raw)}}};')
-        ctor_lines.append(
-            f'__attribute__((constructor)) static void _init_{s}(void) {{ '
-            f'memcpy((void*)&{s}, {arr}, sizeof({arr}) < sizeof({s}) ? sizeof({arr}) : sizeof({s})); }}')
+        if RUNTIME_DATA:
+            ctor_lines.append(f'    if (!PC_RetailCopy((void *)&{s}, sizeof({s}) < {size} ? '
+                              f'sizeof({s}) : {size}, 0x{vram:08x})) return 0;')
+        else:
+            raw = elf_bytes[off:off + size]
+            arr = f'_init_bytes_{s}'
+            out.append(f'static const unsigned char {arr}[{size}] = {{{",".join(str(b) for b in raw)}}};')
+            ctor_lines.append(
+                f'__attribute__((constructor)) static void _init_{s}(void) {{ '
+                f'memcpy((void*)&{s}, {arr}, sizeof({arr}) < sizeof({s}) ? sizeof({arr}) : sizeof({s})); }}')
         stats['safe_extracted'] += 1
         out.append('')
 
@@ -576,7 +590,11 @@ def generate(results, sizes, unresolved_by_probe):
         out.append('')
 
     out.append('')
+    if RUNTIME_DATA:
+        out.append('int PC_RetailInitStatic(void) {')
     out += ctor_lines
+    if RUNTIME_DATA:
+        out.append('    return 1;\n}')
     out.append('')
 
     # Write-if-changed: this runs on every `make link`, and rewriting identical text would only
@@ -595,12 +613,18 @@ def generate(results, sizes, unresolved_by_probe):
 
 
 def main():
-    ValidatePsxExe()
+    if RUNTIME_DATA:
+        if DetectRegion() != 'us':
+            raise SystemExit("runtime PS-X EXE layout is USA-only")
+    else:
+        ValidatePsxExe()
     print("1. Linking to find undefined symbols...")
     syms, link_ok = find_undefined_symbols()
     if link_ok:
         print("Link already succeeds -- nothing to generate.")
         return
+    if RUNTIME_DATA and 'PC_RetailInitStatic' in syms:
+        syms.remove('PC_RetailInitStatic')  # deliberately emitted as a function below
     print(f"   {len(syms)} undefined symbols")
 
     print("2. Finding declarations...")
@@ -620,7 +644,7 @@ def main():
     sizes, unresolved = run_sizeof_probe(results)
     print(f"   resolved {len(sizes)} sizes via compiler probe, {len(unresolved)} need overrides/fallback")
 
-    print(f"5. Extracting real bytes and generating {OUT_C}...")
+    print(f"5. {'Emitting runtime copy records' if RUNTIME_DATA else 'Extracting real bytes'} and generating {OUT_C}...")
     stats = generate(results, sizes, unresolved)
     print(f"   {stats}")
     if stats.get('unchanged'):

@@ -13,7 +13,7 @@ Krom2RawAdd used to return -1 and every DrawSjisText() call rendered nothing
 (the ASCII DrawText() path uses the game's own sFontGlyphBitmaps and was
 unaffected, which is why only *some* windows were blank).
 
-The PsyQ SDK ships the very same charset data in a file,
+The PsyQ SDK ships the very same charset data as a redistributable file,
 psy-q/3.6/PSYQ/BIN/KROMDAT.BIN, whose layout is byte-identical to the BIOS ROM
 region starting at charset 2 (verified: KROMDAT[0x30..] == scph1001.bin
 [0x66030..]). Each glyph is 30 bytes (2 bytes/row * 15 rows, 1bpp, MSB=left).

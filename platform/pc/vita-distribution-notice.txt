@@ -1,0 +1,10 @@
+Vandal Hearts Vita v0.1.0-beta - standalone candidate for review
+
+Use your own supported USA Vandal Hearts disc image and a compatible PS1
+font file in ux0:data/vandalhearts/. Place the raw USA BIN in its game folder
+as Vandal Hearts (USA).bin. On a setup error, Circle retries and Cross exits.
+Converted movies in the movies folder are optional.
+
+The game links decompiled Konami code. The GPL notice covers
+original port work under the terms described by the project NOTICE.
+Private validation only. No publication or redistribution is authorized.

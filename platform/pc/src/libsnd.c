@@ -78,6 +78,14 @@ typedef struct {
 } Vab;
 
 /* Software SPU (pc_spu.c): the sample-accurate voice renderer every key-on goes through. */
+#if defined(VH_SPU_ASYNC) && defined(VH_MULTICORE_V2)
+#include "pc_spu_async.h"
+#define SEQ_FENCE() PC_SpuFenceSequencer()
+static void SeqReleaseSnapshots(void);
+#else
+#define SEQ_FENCE() ((void)0)
+#endif
+
 extern void PC_SpuKeyOn(int voice, const short *pcm, int len, int loopS, int loopE,
                         unsigned int step, float gainL, float gainR,
                         unsigned short adsr1, unsigned short adsr2, int revOn);
@@ -208,6 +216,7 @@ static int ReadU32(const unsigned char *p) {
 }
 
 short SsVabOpenHeadSticky(unsigned char *vabHead, short vabId, unsigned int dummy) {
+    SEQ_FENCE();
     (void)dummy;
     if (vabId < 0 || vabId >= MAX_VAB) return -1;
     if (ReadU32(vabHead) != 0x56414270 && memcmp(vabHead, "pBAV", 4) != 0) {
@@ -281,6 +290,7 @@ short SsVabOpenHeadSticky(unsigned char *vabHead, short vabId, unsigned int dumm
 }
 
 short SsVabTransBodyPartly(unsigned char *vabBody, unsigned int size, short vabId) {
+    SEQ_FENCE();
     if (vabId < 0 || vabId >= MAX_VAB || !s_vabs[vabId].inUse) return -1;
     Vab *vab = &s_vabs[vabId];
     const unsigned char *sizeTable = s_vagSizeTablePtr[vabId];
@@ -376,6 +386,7 @@ short SsVabTransCompleted(short flag) {
 }
 
 void SsVabClose(short vabId) {
+    SEQ_FENCE();
     if (vabId < 0 || vabId >= MAX_VAB) return;
     Vab *vab = &s_vabs[vabId];
     for (int v = 0; v < MAX_VAG; v++) {
@@ -408,6 +419,7 @@ static float  s_reverbDepth = 1.0f;/* SsUtSetReverbDepth, 0..1   */
 static FILE  *SeqLog(void);        /* fwd: diagnostic sink (vh_seq_log.txt) */
 
 void SsInit(void) {
+    SEQ_FENCE();
     /* Just brings up the OpenAL device/context; the software SPU (pc_spu.c) and XA (pc_xa.c)
      * lazily create their own streaming sources on this shared context. No per-voice OpenAL
      * sources or EFX -- synthesis and reverb are done in software. */
@@ -438,6 +450,13 @@ void SsInit(void) {
 
 void SsQuit(void) {
     LibSnd_StopAllVoices();
+#ifdef VH_SPU_ASYNC
+    extern void PC_SpuAsyncShutdown(void);
+    PC_SpuAsyncShutdown();
+#ifdef VH_MULTICORE_V2
+    SeqReleaseSnapshots();
+#endif
+#endif
     if (s_context) {
         alcMakeContextCurrent(NULL);
         alcDestroyContext(s_context);
@@ -493,6 +512,7 @@ static float PitchRatio(int centre, int shift, int note, int fine) {
 }
 
 void LibSnd_StopAllVoices(void) {
+    SEQ_FENCE();
     PC_SpuStopAll();
     for (int i = 0; i < MAX_VOICES; i++) {
         s_voices[i].active = 0;
@@ -565,6 +585,7 @@ static void PlayOnVoice(int voiceIdx, short vabId, short prog, short tone, int n
 }
 
 void SsVoKeyOn(int vabId, int prog, unsigned short pitch, unsigned short vol) {
+    SEQ_FENCE();
     /* `pitch` is a direct fixed-point pitch step (4096 == 1.0x); tone 0 of the program. */
     for (int i = 0; i < MAX_VOICES; i++) {
         if (!s_voices[i].active) {
@@ -602,6 +623,7 @@ void SsVoKeyOn(int vabId, int prog, unsigned short pitch, unsigned short vol) {
 }
 
 void SsVoKeyOff(int vabId, int prog) {
+    SEQ_FENCE();
     for (int i = 0; i < MAX_VOICES; i++) {
         if (s_voices[i].active && s_voices[i].vabId == vabId && s_voices[i].prog == prog) {
             PC_SpuKeyOff(i);
@@ -611,11 +633,13 @@ void SsVoKeyOff(int vabId, int prog) {
 }
 
 short SsUtKeyOnV(short voice, short vabId, short prog, short tone, short note, short fine, short voll, short volr) {
+    SEQ_FENCE();
     PlayOnVoice(voice, vabId, prog, tone, note, fine, voll, volr);
     return voice;
 }
 
 short SsUtKeyOffV(short voice) {
+    SEQ_FENCE();
     if (voice >= 0 && voice < MAX_VOICES) {
         if (SfxLog()) { extern unsigned int SDL_GetTicks(void);
             fprintf(SfxLog(), "t=%6u keyoff v=%d\n", SDL_GetTicks(), voice); }
@@ -657,6 +681,19 @@ typedef struct {
 } Seq;
 
 static Seq s_seqs[MAX_SEQ];
+#if defined(VH_SPU_ASYNC) && defined(VH_MULTICORE_V2)
+static unsigned char *s_seqSnapshots[MAX_SEQ];
+
+static void SeqReleaseSnapshots(void) {
+    for (int i = 0; i < MAX_SEQ; i++) {
+        if (s_seqSnapshots[i]) {
+            memset(&s_seqs[i], 0, sizeof(s_seqs[i]));
+            free(s_seqSnapshots[i]);
+            s_seqSnapshots[i] = NULL;
+        }
+    }
+}
+#endif
 static int s_seqVoiceRR = 0;
 static int s_seqOns = 0, s_seqOffs = 0;   /* diag: note-on / note-off balance */
 
@@ -851,14 +888,31 @@ static int SeqProcessEvent(Seq *s) {
 }
 
 short SsSeqOpen(unsigned int *seqData, short vabId) {
+    SEQ_FENCE();
     /* PsyQ's 2nd arg is the VAB id the sequence plays through (the game passes 1 = SD_SEQ, the
      * music bank), not a mode. Binding to the last-opened VAB instead picks the map's SFX bank
      * during a battle -- the wrong instruments. */
     const unsigned char *d = (const unsigned char *)seqData;
+    uintptr_t addr = (uintptr_t)d, lo = (uintptr_t)gSeqData, hi = lo + PC_GenSize_gSeqData;
+    /* Foreign blobs keep the legacy safety cap. Bound the game's own
+     * staged SEQ data by its generated allocation. */
+    size_t cap = addr >= lo && addr < hi ? hi - addr : SEQ_MAX_BYTES;
+    if (cap < 15) return -1;
     if (!d || !(d[0] == 'p' && d[1] == 'Q' && d[2] == 'E' && d[3] == 'S')) return -1;
     int slot = -1, i;
     for (i = 0; i < MAX_SEQ; i++) if (!s_seqs[i].inUse) { slot = i; break; }
     if (slot < 0) return -1;
+#if defined(VH_SPU_ASYNC) && defined(VH_MULTICORE_V2)
+    /* CD loading can replace the game SEQ staging buffer while the stop
+     * command is still in the game's audio queue. Give the worker stable
+     * bytes bounded by the generated size, owned until SsSeqClose. */
+    if (addr >= lo && addr < hi && PC_SpuBatchRequested()) {
+        s_seqSnapshots[slot] = malloc(cap);
+        if (!s_seqSnapshots[slot]) return -1;
+        memcpy(s_seqSnapshots[slot], d, cap);
+        d = s_seqSnapshots[slot];
+    }
+#endif
     Seq *s = &s_seqs[slot];
     memset(s, 0, sizeof(*s));
     s->inUse = 1;
@@ -866,12 +920,7 @@ short SsSeqOpen(unsigned int *seqData, short vabId) {
     s->ppqn  = (d[8] << 8) | d[9];              if (s->ppqn == 0)  s->ppqn = 480;
     s->tempo = (d[10] << 16) | (d[11] << 8) | d[12]; if (s->tempo == 0) s->tempo = 500000;
     s->base = d + 15;
-    s->end  = d + SEQ_MAX_BYTES;
-    /* SEQ_MAX_BYTES is only a safety cap for a foreign blob; when this song plays out of the
-     * game's own generated gSeqData, bound it to the real staged size instead -- otherwise a
-     * malformed song (no FF 2F) walks 0x40000 bytes past a much smaller buffer. */
-    { uintptr_t addr = (uintptr_t)d, lo = (uintptr_t)gSeqData, hi = lo + PC_GenSize_gSeqData;
-      if (addr >= lo && addr < hi) s->end = gSeqData + PC_GenSize_gSeqData; }
+    s->end  = d + cap;
     s->vabId = (vabId >= 0 && vabId < MAX_VAB && s_vabs[vabId].inUse) ? vabId : g_seqLastVabOpened;
     s->volL = s->volR = 127;
     { int c, n; for (c = 0; c < SEQ_CHANNELS; c++) { s->chVol[c] = 127; s->chProg[c] = 0;
@@ -881,10 +930,11 @@ short SsSeqOpen(unsigned int *seqData, short vabId) {
         fprintf(lg, "[open] slot=%d ppqn=%d tempo=%u boundVab=%d\n", slot, s->ppqn, s->tempo, s->vabId);
         for (i = 0; i < MAX_VAB; i++) if (s_vabs[i].inUse)
             fprintf(lg, "   vab[%d] inUse numPrograms=%d numVag=%d\n", i, s_vabs[i].numPrograms, s_vabs[i].numVag);
-        if (getenv("VH_SEQ_LOG")) { int hb; fprintf(lg, "   hexdump d[0..191] (15-byte header, events from d[15]):\n");
-          for (hb = 0; hb < 192; hb += 16) {
-              int hc; fprintf(lg, "   %04x:", hb);
-              for (hc = 0; hc < 16; hc++) fprintf(lg, " %02x", d[hb + hc]);
+        if (getenv("VH_SEQ_LOG")) { size_t hb, bytes = cap < 192 ? cap : 192;
+          fprintf(lg, "   hexdump (15-byte header, events from d[15]):\n");
+          for (hb = 0; hb < bytes; hb += 16) {
+              size_t hc; fprintf(lg, "   %04x:", (unsigned)hb);
+              for (hc = hb; hc < bytes && hc < hb + 16; hc++) fprintf(lg, " %02x", d[hc]);
               fprintf(lg, "\n"); } }
         fflush(lg); } }
     s_seqDbgNotes = 0;
@@ -894,6 +944,7 @@ short SsSeqOpen(unsigned int *seqData, short vabId) {
 static void SeqReleaseOrphanVoices(short num);   /* stuck-note safety net; defined with SsSeqStop */
 
 void SsSeqPlay(short num, char playMode, short repeatCount) {
+    SEQ_FENCE();
     if (num < 0 || num >= MAX_SEQ || !s_seqs[num].inUse) return;
     Seq *s = &s_seqs[num];
     if (playMode != SSPLAY_PLAY) {
@@ -929,6 +980,7 @@ static void SeqReleaseOrphanVoices(short num) {
 }
 
 void SsSeqStop(short num) {
+    SEQ_FENCE();
     if (num < 0 || num >= MAX_SEQ || !s_seqs[num].inUse) return;
     Seq *s = &s_seqs[num];
     s->playing = 0;
@@ -938,14 +990,20 @@ void SsSeqStop(short num) {
 }
 
 void SsSeqSetVol(short num, short lVol, short rVol) {
+    SEQ_FENCE();
     if (num < 0 || num >= MAX_SEQ || !s_seqs[num].inUse) return;
     s_seqs[num].volL = lVol; s_seqs[num].volR = rVol; /* applied on subsequent note-ons */
 }
 
 void SsSeqClose(short num) {
+    SEQ_FENCE();
     if (num < 0 || num >= MAX_SEQ || !s_seqs[num].inUse) return;
     SsSeqStop(num);
     s_seqs[num].inUse = 0;
+#if defined(VH_SPU_ASYNC) && defined(VH_MULTICORE_V2)
+    free(s_seqSnapshots[num]);
+    s_seqSnapshots[num] = NULL;
+#endif
 }
 
 /* End-of-track handling shared by the real 0x2F end and the runaway-delta watchdog: releases held
@@ -1042,12 +1100,13 @@ void PC_SeqAdvanceSamples(int n) {
 void PC_SeqTick(void) {
     PC_SpuSetMaster(s_masterVolL, s_masterVolR);
     PC_SpuSetReverb(s_reverbOn, s_reverbDepth);        /* SPU reverb (STUDIO_C) */
+    FILE *lg = SeqLog();                               /* initialize before handing off SEQ */
     PC_SpuService();                                   /* drives PC_SeqAdvanceSamples per block */
 
     /* diag: density + note-on/off balance + master vol + wall-clock, ~6x/sec. A jumping timestamp
      * during a silence means the game thread blocked; mvol 0 means an intentional mute; activeSeq 0
      * with a seq still 'playing' means the SEQ stopped. */
-    { static int tk = 0, verbose = -1; FILE *lg = SeqLog();
+    { static int tk = 0, verbose = -1;
       if (verbose < 0) verbose = getenv("VH_SEQ_LOG") ? 1 : 0;   /* gate the ~6x/sec spam; low-volume [note]/[reaper]/SsSeqStop stay on */
       if (lg && verbose && (++tk % 10) == 0) {
           extern unsigned int SDL_GetTicks(void);

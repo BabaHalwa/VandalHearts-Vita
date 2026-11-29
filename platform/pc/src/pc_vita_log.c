@@ -1,9 +1,17 @@
 #include "pc_vita_log.h"
+#include "pc_profile.h"
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
+#ifdef VH_SPU_ASYNC
+#include <psp2/kernel/threadmgr.h>
+#endif
 #include <stdarg.h>
 #include <SDL2/SDL.h>
 #include <string.h>
+#ifdef VH_VITA_RELEASE
+#include "pc_release_settings.h"
+#include <psp2/io/stat.h>
+#endif
 
 /* Main-thread logging. A tick's complete records share a single open/write/
  * close cycle. Closed batches survive a process abort. */
@@ -15,9 +23,25 @@ static PcVitaLogStats stats;
 enum { LOG_QUEUE = 16, LOG_CHUNK = sizeof(batch) };
 static struct { size_t size; char data[LOG_CHUNK]; } queue[LOG_QUEUE];
 static SDL_atomic_t produced, consumed, stopping;
+static SDL_atomic_t asyncIo;
 static SDL_sem *ready;
 static SDL_Thread *writer;
 static unsigned dropped, writtenBatches, writeErrors;
+static SceUID OpenLog(void) {
+#ifdef VH_VITA_RELEASE
+    SceIoStat info;
+    if (sceIoGetstat(PC_VITA_LOG_PATH, &info) >= 0 && info.st_size >= 1024 * 1024) {
+        const char *previous = PC_VITA_LOG_PATH ".previous";
+        sceIoRemove(previous);
+        if (sceIoRename(PC_VITA_LOG_PATH, previous) < 0) return -1;
+    }
+#endif
+    return sceIoOpen(PC_VITA_LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+}
+#ifdef VH_SPU_ASYNC
+static SDL_atomic_t writerThreadId;
+int PC_VitaLogThreadId(void) { return SDL_AtomicGet(&writerThreadId); }
+#endif
 
 static int WriteAll(SceUID fd, const char *data, size_t size) {
     while (size) {
@@ -31,13 +55,17 @@ static int WriteAll(SceUID fd, const char *data, size_t size) {
 
 static int SDLCALL LogWriter(void *unused) {
     (void)unused;
+#ifdef VH_SPU_ASYNC
+    SDL_AtomicSet(&writerThreadId, sceKernelGetThreadId());
+#endif
     unsigned tail = 0;
     for (;;) {
         SDL_SemWait(ready);
         unsigned head = (unsigned)SDL_AtomicGet(&produced);
         if (tail == head && SDL_AtomicGet(&stopping)) break;
         if (tail == head) continue;
-        SceUID fd = sceIoOpen(PC_VITA_LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+        uint64_t ioStart = sceKernelGetProcessTimeWide();
+        SceUID fd = OpenLog();
         while (tail != head) {
             unsigned i = tail % LOG_QUEUE;
             if (fd < 0 || !WriteAll(fd, queue[i].data, queue[i].size)) writeErrors++;
@@ -45,8 +73,12 @@ static int SDLCALL LogWriter(void *unused) {
             SDL_AtomicSet(&consumed, (int)++tail);
         }
         if (fd >= 0 && sceIoClose(fd) < 0) writeErrors++;
+        SDL_AtomicAdd(&asyncIo, (int)(sceKernelGetProcessTimeWide() - ioStart));
         if (SDL_AtomicGet(&stopping) && tail == (unsigned)SDL_AtomicGet(&produced)) break;
     }
+#ifdef VH_SPU_ASYNC
+    SDL_AtomicSet(&writerThreadId, 0);
+#endif
     return 0;
 }
 
@@ -72,6 +104,7 @@ void PC_VitaLogStopAsync(void) {
 
 static void WriteRecords(const char *records, size_t length) {
     if (writer) {
+        uint64_t start = PC_PROFILE_START();
         unsigned head = (unsigned)SDL_AtomicGet(&produced);
         unsigned tail = (unsigned)SDL_AtomicGet(&consumed);
         if (head - tail >= LOG_QUEUE) { dropped++; return; }
@@ -80,10 +113,11 @@ static void WriteRecords(const char *records, size_t length) {
         queue[slot].size = length;
         SDL_AtomicSet(&produced, (int)(head + 1));
         SDL_SemPost(ready);
+        if (start) stats.enqueue += sceKernelGetProcessTimeWide() - start;
         return;
     }
     uint64_t start = sceKernelGetProcessTimeWide();
-    SceUID fd = sceIoOpen(PC_VITA_LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    SceUID fd = OpenLog();
     uint64_t opened = sceKernelGetProcessTimeWide();
     stats.open += opened - start;
     if (fd >= 0) {
@@ -107,15 +141,21 @@ void PC_VitaLogEndBatch(void) {
     batchActive = 0;
 }
 
-PcVitaLogStats PC_VitaLogStats(void) { return stats; }
+PcVitaLogStats PC_VitaLogStats(void) {
+    PcVitaLogStats snapshot = stats;
+    snapshot.asyncIo = (uint32_t)SDL_AtomicGet(&asyncIo);
+    return snapshot;
+}
 
 void PC_VitaLog(const char *format, ...) {
     static char record[8192];
     static size_t used;
+    uint64_t start = PC_PROFILE_START();
     va_list args;
     va_start(args, format);
     int length = vsnprintf(record + used, sizeof(record) - used, format, args);
     va_end(args);
+    if (start) stats.format += sceKernelGetProcessTimeWide() - start;
     if (length < 0) return;
     if ((size_t)length >= sizeof(record) - used) {
         static const char end[] = " [truncated]\n";
@@ -125,6 +165,21 @@ void PC_VitaLog(const char *format, ...) {
         used += length;
     }
     if (!used || record[used - 1] != '\n') return;
+#ifdef VH_VITA_RELEASE
+    if (!g_vhReleaseVerbose &&
+        strncmp(record, "[boot]", 6) && strncmp(record, "\n[boot]", 7) &&
+        strncmp(record, "[power]", 7) &&
+        strncmp(record, "\n*** ", 5) &&
+        strncmp(record, "PC_Config:", 10) && strncmp(record, "PC_Bootstrap:", 13) &&
+        !strstr(record, " failed") && !strstr(record, " error") &&
+        !strstr(record, "fallback=MDEC") &&
+        strncmp(record, "[fmv] decoder=AVPlayer", 22) &&
+        strncmp(record, "[FPS]", 5)) {
+        used = 0;
+        return;
+    }
+#endif
+    stats.records++;
     if (batchActive) {
         if (used > sizeof(batch) - batchUsed) {
             WriteRecords(batch, batchUsed);

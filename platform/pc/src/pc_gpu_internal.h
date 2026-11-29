@@ -44,6 +44,9 @@ typedef struct {
 } RenderCtx;
 /* PS1 primitive packet coordinates and UVs are integral, including sprite extents. */
 typedef struct { int x, y, u, v; } RVert;
+#ifdef VH_WIDE_VALIDATE
+void PC_WideValidateTarget(unsigned short *pixels, int stride);
+#endif
 /* Unwrapped 12.12 DDA coordinates (including the PS1 half-texel seed)
  * evaluated at each triangle vertex. Returns zero for a degenerate triangle. */
 #define PC_RASTER_UV_ONE 4096
@@ -97,5 +100,8 @@ int  TrcPatchPolicy(void);
 int  PC_GpuReplayTrace(const char *path);
 int  PC_GpuBenchmark(const char *mode, const char *path);
 int  PC_GpuBenchmarkPresent(const char *heading, const char *progress);
+#ifdef VH_VITA_PUBLIC_BETA
+int  PC_GpuSetupRetry(const char *message, const char *discPath);
+#endif
 
 #endif /* PC_GPU_INTERNAL_H */

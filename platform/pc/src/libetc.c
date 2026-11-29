@@ -179,6 +179,10 @@ static unsigned int pc_pad_read(void) {
 /* Options-overlay pad filter: sits between the raw pad word and what the game reads, idempotent
  * across repeated same-frame calls (PadRead(0) is read twice per battle frame). See
  * docs/pc-port/subsystems/kernel.md, "Pad input". */
+#ifdef VH_VITA_RELEASE
+#include "pc_release_settings.h"
+static int releaseMovie, startPulse, startChord;
+#endif
 static unsigned int PC_OverlayFilterPad(unsigned int raw) {
     static unsigned int prev = 0;
     static int chordLatch = 0;
@@ -190,8 +194,24 @@ static unsigned int PC_OverlayFilterPad(unsigned int raw) {
     unsigned int newpress = raw & ~prev;         /* rising edges vs the previous distinct read */
     unsigned int out = raw;
 
+#ifdef VH_VITA_RELEASE
+    /* Delay a bare START until release. Either order of the chord is then
+     * safe, even when the game polls twice before the next engine tick. */
+    out &= ~(unsigned)PADstart;
+    if (selHeld) { startChord = 1; startPulse = 0; }
+    if (!startHeld && (prev & PADstart) && !startChord && !wasOpen) startPulse = 1;
+    if (!startHeld && !selHeld) startChord = 0;
+    if (startPulse && !wasOpen) out |= PADstart;
+#endif
     if (selHeld && startHeld) {                   /* chord: toggle once per press (latched) */
-        if (!chordLatch) { PC_OverlayToggle(); chordLatch = 1; }
+        if (!chordLatch) {
+#ifdef VH_VITA_RELEASE
+            if (!releaseMovie) PC_OverlayToggle();
+#else
+            PC_OverlayToggle();
+#endif
+            chordLatch = 1;
+        }
     } else {
         chordLatch = 0;
     }
@@ -262,9 +282,25 @@ unsigned int PadRead(int id) {
 
     /* PadRead(0) packs both controller ports into one 32-bit value (port 0 in the low 16 bits, port
      * 1 in the high 16); no second controller is mapped, so the high half stays zero. */
-    PC_BattleSpeedInput(p1);          /* battle fast-forward, pad-2 L2/R2 */
-    return PC_OverlayFilterPad(p1);   /* chord/overlay input filter */
+    unsigned int filtered = PC_OverlayFilterPad(p1);
+    PC_BattleSpeedInput(filtered);    /* battle fast-forward, pad-2 L2/R2 */
+    return filtered;
 }
+
+#ifdef VH_VITA_RELEASE
+int PC_ReleaseOptionsTick(int movie) {
+    releaseMovie = movie;
+    startPulse = 0;
+    int wasOpen = PC_OverlayIsOpen();
+    PadRead(0);
+    if (PC_OverlayIsOpen()) {
+        PC_ReleaseDrawMenu();
+        SDL_Delay(16);
+        return 1;
+    }
+    return wasOpen;
+}
+#endif
 
 int VSync(int mode) {
     if (!s_vsyncInitialized) {
@@ -292,6 +328,9 @@ int VSync(int mode) {
     /* Fast-forward resets to 1x on leaving battle, so it never carries into the next battle or an
      * overworld save -- each battle starts at normal speed. */
     PC_BattleSpeedReset();
+#ifdef VH_SPU_ASYNC
+    { extern void PC_SpuAsyncPoll(void); PC_SpuAsyncPoll(); }
+#endif
     /* Divide the per-tick idle wait by the speed factor so N whole ticks fit the wall-clock of one --
      * outside battle PC_BattleSpeedGet() returns 1 (no-op). */
     double frameMs = FRAME_MS_F / (double)PC_BattleSpeedGet();
@@ -312,6 +351,9 @@ int VSync(int mode) {
     }
 
     PC_DiagVSyncRows();   /* the VH_*_LOG per-tick CSV rows (pc_diag.c) */
+#ifdef VH_MULTICORE_V2
+    { extern void PC_SpuAsyncPoll(void); PC_SpuAsyncPoll(); }
+#endif
     PC_PROFILE_END(PCP_PACING, profileStart);
 
     profileStart = PC_PROFILE_START();

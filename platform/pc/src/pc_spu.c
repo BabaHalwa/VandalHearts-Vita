@@ -13,6 +13,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include "pc_profile.h"
+#ifdef VH_SPU_ASYNC
+#include <SDL2/SDL.h>
+#include <stdint.h>
+#include "pc_spu_async.h"
+#include "pc_vita_log.h"
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/power.h>
+#endif
+static void SpuCommitAsync(int wait);
+#ifdef VH_MULTICORE_V2
+#define SPU_FENCE() PC_SpuRefillFence()
+#else
+#define SPU_FENCE() SpuCommitAsync(1)
+#endif
+#else
+#define SPU_FENCE() ((void)0)
+#endif
 
 #define SPU_VOICES        32          /* matches libsnd.c MAX_VOICES (voice indices)          */
 #if defined(VH_VITA_FAST_SPU) && defined(__ARM_NEON)
@@ -99,6 +117,7 @@ static int    s_alReady = 0;
 static int    s_started = 0;
 
 void PC_SpuSetMaster(int l127, int r127) {
+    SPU_FENCE();
     s_masterL = (l127 < 0 ? 0 : l127) / 127.0f;
     s_masterR = (r127 < 0 ? 0 : r127) / 127.0f;
 }
@@ -122,6 +141,7 @@ void PC_SpuKeyOn(int voice, const short *pcm, int len, int loopS, int loopE,
                  unsigned short adsr1, unsigned short adsr2, int revOn) {
     SpuVoice *v;
     if (voice < 0 || voice >= SPU_VOICES || !pcm || len <= 0) return;
+    SPU_FENCE();
     if (step < 1) step = 1;
     if (step > SPU_MAX_STEP) step = SPU_MAX_STEP;
     v = &s_v[voice];
@@ -143,11 +163,13 @@ void PC_SpuKeyOn(int voice, const short *pcm, int len, int loopS, int loopE,
 /* Tag a voice with the sample/program/note it plays, so the VH_SPU_TRACE rows identify which
  * VAG each note uses. Called right after PC_SpuKeyOn by libsnd. */
 void PC_SpuSetVoiceDebugId(int voice, int vag, int prog, int note) {
+    SPU_FENCE();
     if (voice < 0 || voice >= SPU_VOICES) return;
     s_v[voice].dbgVag = vag; s_v[voice].dbgProg = prog; s_v[voice].dbgNote = note;
 }
 
 void PC_SpuKeyOff(int voice) {
+    SPU_FENCE();
     if (voice < 0 || voice >= SPU_VOICES) return;
     if (s_v[voice].active) s_v[voice].adsrPhase = ADSR_RELEASE;
 }
@@ -215,6 +237,7 @@ static int SpuAdsrAdvance(SpuVoice *v) {
 }
 
 void PC_SpuStopAll(void) {
+    SPU_FENCE();
     int i;
     for (i = 0; i < SPU_VOICES; i++) { s_v[i].active = 0; s_v[i].adsrPhase = ADSR_OFF; }
 }
@@ -225,6 +248,7 @@ void PC_SpuStopAll(void) {
 void PC_SpuStopVoicesUsing(const short *pcm) {
     int i;
     if (!pcm) return;
+    SPU_FENCE();
     for (i = 0; i < SPU_VOICES; i++) {
         if (s_v[i].pcm == pcm) { s_v[i].active = 0; s_v[i].adsrPhase = ADSR_OFF; }
     }
@@ -234,6 +258,7 @@ void PC_SpuStopVoicesUsing(const short *pcm) {
  * software-SPU note has finished on its own (one-shot end or release). */
 int PC_SpuVoiceActive(int voice) {
     if (voice < 0 || voice >= SPU_VOICES) return 0;
+    SPU_FENCE();
     return s_v[voice].active;
 }
 
@@ -242,6 +267,7 @@ int PC_SpuVoiceActive(int voice) {
  * releasing voice. */
 int PC_SpuVoiceReleasing(int voice) {
     if (voice < 0 || voice >= SPU_VOICES) return 1;
+    SPU_FENCE();
     return s_v[voice].adsrPhase == ADSR_RELEASE || s_v[voice].adsrPhase == ADSR_OFF;
 }
 
@@ -379,6 +405,7 @@ static float s_revDepth = 0.0f;         /* 0..1 wet mix, from SsUtSetReverbDepth
 
 /* Wet-mix reverb depth, driven by the game via SsUtSetReverbDepth (pushed each VSync). */
 void PC_SpuSetReverb(int on, float depth) {
+    SPU_FENCE();
     s_revOn = on;
     s_revDepth = depth;
 }
@@ -536,7 +563,7 @@ static void SpuTrace(void) {
 }
 
 /* Render `frames` stereo samples (interleaved s16) by summing active voices. */
-static void SpuRenderBlock(short *out, int frames) {
+static void SpuRender(short *out, int frames, int profile) {
     int f, i;
 #ifdef VH_VITA_FAST_SPU
     InitReverbOffsets();
@@ -545,14 +572,14 @@ static void SpuRenderBlock(short *out, int frames) {
 #endif
 #endif
     AnalogInit();
-    SpuTrace();
+    if (profile) SpuTrace();
     int roster[SPU_VOICES], count = 0;
     for (i = 0; i < SPU_VOICES; i++)
         if (s_v[i].active) roster[count++] = i;
     for (f = 0; f < frames; f++) {
         float accL = 0.0f, accR = 0.0f;
         float revSendL = 0.0f, revSendR = 0.0f;  /* only mode-bit2 voices (see SpuVoice.revOn) */
-        PcProfileTime sample = (f & 127) == 0 ? PC_PROFILE_START() : 0;
+        PcProfileTime sample = profile && (f & 127) == 0 ? PC_PROFILE_START() : 0;
         for (i = 0; i < count; i++) {
             SpuVoice *v = &s_v[roster[i]];
             float s, env;
@@ -590,6 +617,10 @@ static void SpuRenderBlock(short *out, int frames) {
     }
 }
 
+static void SpuRenderBlock(short *out, int frames) {
+    SpuRender(out, frames, 1);
+}
+
 /* ---- sink plumbing (mirror pc_xa.c) ---- */
 static void SpuEnsureAl(void) {
     if (s_alReady) return;
@@ -620,31 +651,528 @@ static void SpuRecycle(void) {
  * frame clock (removes frame-jitter / loop-point hiccups). Defined in libsnd.c. */
 extern void PC_SeqAdvanceSamples(int n);
 
+static void SpuQueueBlock(ALuint buf, const short *block) {
+    PcProfileTime timer = PC_PROFILE_START();
+    alBufferData(buf, AL_FORMAT_STEREO16, block,
+                 SPU_BLOCK_FRAMES * 2 * (int)sizeof(short), SPU_RATE);
+    PC_PROFILE_END(PCP_SPU_BUFFER, timer);
+    timer = PC_PROFILE_START();
+    alSourceQueueBuffers(s_source, 1, &buf);
+    PC_PROFILE_END(PCP_SPU_QUEUE, timer);
+}
+
+#ifdef VH_SPU_ASYNC
+enum { SPU_SLOT_IDLE, SPU_SLOT_READY, SPU_SLOT_RUNNING, SPU_SLOT_DONE };
+static struct {
+    SDL_Thread *thread;
+    SDL_mutex *mutex;
+    SDL_cond *cond;
+    int requested, effective, ready, stop, state;
+    int threadId, affinity, affinityRc, core;
+    int pending;                        /* main thread only */
+    ALuint buffer;                      /* OpenAL is main-thread only */
+    uint64_t firstSample;
+    short pcm[SPU_BLOCK_FRAMES * 2];
+    uint64_t renderUs, idleUs, idleStart, lastSample;
+    unsigned completed;
+} s_spuWorker;
+static int s_spuWorkerTried;
+static uint64_t s_spuSampleCursor, s_spuFenceUs;
+static unsigned s_spuFences, s_spuSubmitted, s_spuSyncBlocks, s_spuUnderruns, s_mcPresents;
+static char s_mcOverlay[3][64];
+
+#ifdef VH_MULTICORE_V2
+/* One refill owns the sequencer and mixer up to its final sample boundary.
+ * Buffers are reserved on the game thread and returned in sample order.
+ * Publishing PCM never transfers the OpenAL source or context. */
+static struct {
+    ALuint buffer[SPU_NUM_BUFFERS];
+    short pcm[SPU_NUM_BUFFERS][SPU_BLOCK_FRAMES * 2];
+    int count, produced, consumed;
+    SDL_threadID owner;
+    unsigned refills, peak, sinkLow, sinkSamples;
+    uint64_t lastService, maxServiceGap;
+} s_refill;
+static int s_batchRefill;
+static void SpuV2Poll(int wait);
+
+void PC_SpuRefillFence(void) {
+    if (s_batchRefill) {
+        if (SDL_ThreadID() != s_refill.owner) SpuV2Poll(1);
+    } else {
+        SpuCommitAsync(1);
+    }
+}
+
+void PC_SpuFenceSequencer(void) {
+    if (s_batchRefill) PC_SpuRefillFence();
+}
+
+void PC_SpuPollRefill(void) {
+    if (s_batchRefill) SpuV2Poll(0);
+}
+#endif
+
+static int SpuRequestedMode(void) {
+    const char *setting = getenv("VH_THREADS");
+    if (!setting || !strcmp(setting, "3")) return 3;
+    return !strcmp(setting, "4") ? 4 : 1;
+}
+
+#ifdef VH_MULTICORE_V2
+int PC_SpuBatchRequested(void) {
+    const char *refill = getenv("VH_SPU_REFILL");
+    return refill && !strcmp(refill, "batch") && SpuRequestedMode() > 1 &&
+           !getenv("VH_SPU_TRACE") && !getenv("VH_SEQ_LOG");
+}
+#endif
+
+static uint64_t SpuNowUs(void) {
+    return (uint64_t)(SDL_GetPerformanceCounter() * (1000000.0 / SDL_GetPerformanceFrequency()));
+}
+
+static int SpuWorkerMain(void *unused) {
+    (void)unused;
+    int effective = 3, affinity = -1, affinityRc = -1, id = -1, core = -1;
+#ifdef __vita__
+    id = sceKernelGetThreadId();
+    if (s_spuWorker.requested == 4) {
+        affinityRc = sceKernelChangeThreadCpuAffinityMask(id, 0x80000);
+        if (affinityRc >= 0) {
+            /* Let the scheduler run the worker under its new mask before
+             * accepting fourth-core execution. A mask alone is insufficient. */
+            sceKernelDelayThread(1000);
+            SceKernelThreadInfo info = {.size = sizeof(info)};
+            if (!sceKernelGetThreadInfo(id, &info) &&
+                info.currentCpuAffinityMask == 0x80000 && info.currentCpuId == 3)
+                effective = 4;
+        }
+    }
+    if (effective != 4) {
+        int rc = sceKernelChangeThreadCpuAffinityMask(id, 0x70000);
+        if (s_spuWorker.requested != 4) affinityRc = rc;
+    }
+    SceKernelThreadInfo info = {.size = sizeof(info)};
+    affinity = sceKernelGetThreadCpuAffinityMask(id);
+    if (!sceKernelGetThreadInfo(id, &info)) core = info.currentCpuId;
+    /* Refuse a worker left on an unverified fourth-core-only mask. */
+    if (effective != 4 && ((affinity > 0 && (affinity & 0x80000)) || core == 3)) effective = 1;
+#endif
+    SDL_LockMutex(s_spuWorker.mutex);
+#ifdef VH_MULTICORE_V2
+    s_refill.owner = SDL_ThreadID();
+#endif
+    s_spuWorker.threadId = id;
+    s_spuWorker.affinity = affinity;
+    s_spuWorker.affinityRc = affinityRc;
+    s_spuWorker.core = core;
+    s_spuWorker.effective = effective;
+    s_spuWorker.ready = 1;
+    SDL_CondBroadcast(s_spuWorker.cond);
+    while (!s_spuWorker.stop && effective != 1) {
+        s_spuWorker.idleStart = SpuNowUs();
+        while (!s_spuWorker.stop && s_spuWorker.state != SPU_SLOT_READY)
+            SDL_CondWait(s_spuWorker.cond, s_spuWorker.mutex);
+        s_spuWorker.idleUs += SpuNowUs() - s_spuWorker.idleStart;
+        s_spuWorker.idleStart = 0;
+        if (s_spuWorker.stop) break;
+        uint64_t first = s_spuWorker.firstSample;
+        s_spuWorker.state = SPU_SLOT_RUNNING;
+#ifdef VH_MULTICORE_V2
+        if (s_batchRefill) {
+            for (int i = 0; i < s_refill.count; i++) {
+                SDL_UnlockMutex(s_spuWorker.mutex);
+                uint64_t start = SpuNowUs();
+                PC_SeqAdvanceSamples(SPU_BLOCK_FRAMES);
+                SpuRender(s_refill.pcm[i], SPU_BLOCK_FRAMES, 0);
+                uint64_t elapsed = SpuNowUs() - start;
+                SDL_LockMutex(s_spuWorker.mutex);
+                s_spuWorker.renderUs += elapsed;
+                s_spuWorker.lastSample = first + (i + 1) * SPU_BLOCK_FRAMES;
+                s_spuWorker.completed++;
+                s_refill.produced++;
+                SDL_CondBroadcast(s_spuWorker.cond);
+            }
+            s_spuWorker.state = SPU_SLOT_DONE;
+            continue;
+        }
+#endif
+        SDL_UnlockMutex(s_spuWorker.mutex);
+        uint64_t start = SpuNowUs();
+        /* Only this thread owns mixer, voice and reverb state until DONE.
+         * Main-thread profile counters, OpenAL and the sequencer stay out. */
+        SpuRender(s_spuWorker.pcm, SPU_BLOCK_FRAMES, 0);
+        uint64_t elapsed = SpuNowUs() - start;
+        SDL_LockMutex(s_spuWorker.mutex);
+        s_spuWorker.renderUs += elapsed;
+        s_spuWorker.lastSample = first + SPU_BLOCK_FRAMES;
+        s_spuWorker.completed++;
+        s_spuWorker.state = SPU_SLOT_DONE;
+        SDL_CondBroadcast(s_spuWorker.cond);
+    }
+    SDL_UnlockMutex(s_spuWorker.mutex);
+    return 0;
+}
+
+static int SpuTakeAsync(int wait) {
+    if (!s_spuWorker.pending) return 0;
+    SDL_LockMutex(s_spuWorker.mutex);
+    if (wait && s_spuWorker.state != SPU_SLOT_DONE) {
+        uint64_t start = SpuNowUs();
+        while (s_spuWorker.state != SPU_SLOT_DONE)
+            SDL_CondWait(s_spuWorker.cond, s_spuWorker.mutex);
+        s_spuFenceUs += SpuNowUs() - start;
+        s_spuFences++;
+    }
+    int done = s_spuWorker.state == SPU_SLOT_DONE;
+    if (done) {
+        s_spuWorker.pending = 0;
+        s_spuWorker.state = SPU_SLOT_IDLE;
+    }
+    SDL_UnlockMutex(s_spuWorker.mutex);
+    return done;
+}
+
+static void SpuCommitAsync(int wait) {
+#ifdef VH_MULTICORE_V2
+    if (s_batchRefill) {
+        SpuV2Poll(wait);
+        return;
+    }
+#endif
+    if (SpuTakeAsync(wait)) SpuQueueBlock(s_spuWorker.buffer, s_spuWorker.pcm);
+}
+
+void PC_SpuAsyncPoll(void) { SpuCommitAsync(0); }
+
+void PC_SpuAsyncShutdown(void) {
+    if (!s_spuWorker.thread) return;
+    SpuCommitAsync(1);
+    SDL_LockMutex(s_spuWorker.mutex);
+    s_spuWorker.stop = 1;
+    SDL_CondBroadcast(s_spuWorker.cond);
+    SDL_UnlockMutex(s_spuWorker.mutex);
+    SDL_WaitThread(s_spuWorker.thread, NULL);
+    SDL_DestroyCond(s_spuWorker.cond);
+    SDL_DestroyMutex(s_spuWorker.mutex);
+    s_spuWorker.thread = NULL;
+    s_spuWorker.effective = 1;
+#ifdef VH_MULTICORE_V2
+    s_batchRefill = 0;
+#endif
+}
+
+static void SpuStartAsync(void) {
+    if (s_spuWorkerTried) return;
+    s_spuWorkerTried = 1;
+    s_spuWorker.requested = SpuRequestedMode();
+    s_spuWorker.effective = 1;
+    const char *refill = getenv("VH_SPU_REFILL");
+    int synchronous = refill && !strcmp(refill, "sync");
+    if (s_spuWorker.requested == 1 || synchronous || getenv("VH_SPU_TRACE")) {
+        PC_LOG("[multicore] requested=%d effective=1%s\n", s_spuWorker.requested,
+               synchronous ? " (synchronous refill selected)" :
+               s_spuWorker.requested == 1 ? "" : " (SPU trace enabled)");
+        return;
+    }
+#ifdef VH_MULTICORE_V2
+    s_batchRefill = PC_SpuBatchRequested();
+#endif
+    s_spuWorker.mutex = SDL_CreateMutex();
+    s_spuWorker.cond = SDL_CreateCond();
+    if (s_spuWorker.mutex && s_spuWorker.cond)
+        s_spuWorker.thread = SDL_CreateThread(SpuWorkerMain, "VH SPU render", NULL);
+    if (!s_spuWorker.thread) {
+#ifdef VH_MULTICORE_V2
+        s_batchRefill = 0;
+#endif
+        if (s_spuWorker.cond) SDL_DestroyCond(s_spuWorker.cond);
+        if (s_spuWorker.mutex) SDL_DestroyMutex(s_spuWorker.mutex);
+        PC_LOG("[multicore] requested=%d effective=1 worker creation failed: %s\n",
+               s_spuWorker.requested, SDL_GetError());
+        return;
+    }
+    SDL_LockMutex(s_spuWorker.mutex);
+    while (!s_spuWorker.ready) SDL_CondWait(s_spuWorker.cond, s_spuWorker.mutex);
+    SDL_UnlockMutex(s_spuWorker.mutex);
+    PC_LOG("[multicore] requested=%d effective=%d worker=%d affinityWrite=0x%x affinity=0x%x startupCore=%d\n",
+           s_spuWorker.requested, s_spuWorker.effective, s_spuWorker.threadId,
+           s_spuWorker.affinityRc, s_spuWorker.affinity, s_spuWorker.core);
+    if (s_spuWorker.effective == 1 || atexit(PC_SpuAsyncShutdown) != 0) PC_SpuAsyncShutdown();
+#ifdef VH_MULTICORE_V2
+    PC_LOG("[spu-refill] mode=%s slots=%d\n",
+           s_batchRefill ? "batch" : s_spuWorker.thread ? "tail" : "sync",
+           s_batchRefill ? SPU_NUM_BUFFERS : s_spuWorker.thread != NULL);
+#endif
+}
+
+#ifdef VH_MULTICORE_V2
+static void SpuDispatchRefill(void) {
+    if (!s_bufFreeCount) return;
+    SDL_LockMutex(s_spuWorker.mutex);
+    s_refill.count = s_bufFreeCount;
+    s_refill.produced = s_refill.consumed = 0;
+    for (int i = 0; i < s_refill.count; i++)
+        s_refill.buffer[i] = s_bufFree[--s_bufFreeCount];
+    s_spuWorker.firstSample = s_spuSampleCursor;
+    s_spuSampleCursor += s_refill.count * SPU_BLOCK_FRAMES;
+    s_spuSubmitted += s_refill.count;
+    s_refill.refills++;
+    if (s_refill.peak < (unsigned)s_refill.count) s_refill.peak = s_refill.count;
+    s_spuWorker.pending = 1;
+    s_spuWorker.state = SPU_SLOT_READY;
+    SDL_CondSignal(s_spuWorker.cond);
+    SDL_UnlockMutex(s_spuWorker.mutex);
+}
+
+/* Count freshly queued recovery buffers separately from the drained ones.
+ * OpenAL implementations can report buffers on a stopped source as processed. */
+static int s_refillRecovering, s_refillRestartBuffers;
+
+static void SpuCheckRefillSink(void) {
+    ALint state = 0;
+    alGetSourcei(s_source, AL_SOURCE_STATE, &state);
+    if (state != AL_PLAYING && !s_refillRecovering) {
+        if (s_started && state == AL_STOPPED) s_spuUnderruns++;
+        SpuRecycle();
+        s_refillRecovering = 1;
+    }
+}
+
+static void SpuV2Poll(int wait) {
+    if (!s_spuWorker.pending) return;
+    for (;;) {
+        SDL_LockMutex(s_spuWorker.mutex);
+        if (wait && s_refill.consumed == s_refill.produced) {
+            uint64_t start = SpuNowUs();
+            while (s_refill.consumed == s_refill.produced)
+                SDL_CondWait(s_spuWorker.cond, s_spuWorker.mutex);
+            s_spuFenceUs += SpuNowUs() - start;
+            s_spuFences++;
+        }
+        int first = s_refill.consumed, end = s_refill.produced;
+        s_refill.consumed = end;
+        int done = s_spuWorker.state == SPU_SLOT_DONE;
+        if (done) {
+            s_spuWorker.pending = 0;
+            s_spuWorker.state = SPU_SLOT_IDLE;
+        }
+        SDL_UnlockMutex(s_spuWorker.mutex);
+        for (int i = first; i < end; i++) {
+            SpuCheckRefillSink();
+            SpuQueueBlock(s_refill.buffer[i], s_refill.pcm[i]);
+            if (s_refillRecovering && ++s_refillRestartBuffers >= 2) {
+                alSourcePlay(s_source);
+                s_started = 1;
+                s_refillRecovering = s_refillRestartBuffers = 0;
+            }
+        }
+        if (!wait || done) return;
+    }
+}
+#endif
+
+static void SpuDispatch(ALuint buffer, uint64_t firstSample) {
+    SDL_LockMutex(s_spuWorker.mutex);
+    s_spuWorker.buffer = buffer;
+    s_spuWorker.firstSample = firstSample;
+    s_spuWorker.pending = 1;
+    s_spuWorker.state = SPU_SLOT_READY;
+    s_spuSubmitted++;
+    SDL_CondBroadcast(s_spuWorker.cond);
+    SDL_UnlockMutex(s_spuWorker.mutex);
+}
+
+void PC_MulticorePresented(void) {
+    s_mcPresents++;
+    PC_SpuAsyncPoll();
+}
+
+const char *PC_MulticoreOverlay(unsigned row) {
+#ifdef VH_VITA_RELEASE
+    extern int g_vhReleaseMulticoreOsd;
+    int enabled = g_vhReleaseMulticoreOsd;
+#else
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *setting = getenv("VH_MULTICORE_OSD");
+        enabled = setting && !strcmp(setting, "1");
+    }
+#endif
+    return enabled && row < 3 && s_mcOverlay[row][0] ? s_mcOverlay[row] : NULL;
+}
+
+void PC_MulticoreReport(unsigned frames, double frameMs, double gpuWaitMs, double limiterMs) {
+    static uint64_t previousReport, prevWork, prevIdle, prevFence;
+    static unsigned prevSubmit, prevSync, prevStalls, prevUnderruns;
+    uint64_t now = SpuNowUs(), elapsed = previousReport ? now - previousReport : 0;
+    uint64_t work = 0, idle = 0, lastSample = 0;
+    unsigned completed = 0, depth = 0, capacity = 1;
+#ifdef VH_MULTICORE_V2
+    unsigned pcmReady = 0;
+#endif
+    int cores[4] = {-1, -1, -1, -1}, core = s_spuWorker.thread ? s_spuWorker.core : -1;
+    int arm = 0, gpu = 0;
+    if (s_spuWorker.thread) {
+        SDL_LockMutex(s_spuWorker.mutex);
+        work = s_spuWorker.renderUs;
+        idle = s_spuWorker.idleUs;
+        if (s_spuWorker.idleStart) idle += SpuNowUs() - s_spuWorker.idleStart;
+        lastSample = s_spuWorker.lastSample;
+        completed = s_spuWorker.completed;
+        depth = s_spuWorker.pending;
+#ifdef VH_MULTICORE_V2
+        if (s_batchRefill) {
+            capacity = SPU_NUM_BUFFERS;
+            depth = s_spuWorker.pending ? s_refill.count - s_refill.consumed : 0;
+            pcmReady = s_spuWorker.pending ? s_refill.produced - s_refill.consumed : 0;
+        }
+#endif
+        SDL_UnlockMutex(s_spuWorker.mutex);
+    }
+#ifdef __vita__
+    static uint64_t lastCoreIdle[4], lastMainRun, lastWorkerRun, lastLoggerRun;
+    SceKernelSystemInfo system = {.size = sizeof(system)};
+    if (!sceKernelGetSystemInfo(&system)) {
+        for (unsigned i = 0; i < 4; i++) {
+            uint64_t next = system.cpuInfo[i].idleClock;
+            if (elapsed && next >= lastCoreIdle[i] &&
+                (system.activeCpuMask & ((1u << i) | (0x10000u << i)))) {
+                uint64_t idleDelta = next - lastCoreIdle[i];
+                if (idleDelta <= elapsed + elapsed / 10)
+                    cores[i] = 100 - (int)(100 * (idleDelta < elapsed ? idleDelta : elapsed) / elapsed);
+            }
+            lastCoreIdle[i] = next;
+        }
+    }
+    SceKernelThreadInfo mainInfo = {.size = sizeof(mainInfo)}, worker = {.size = sizeof(worker)};
+    int mainOk = !sceKernelGetThreadInfo(sceKernelGetThreadId(), &mainInfo);
+    int workerOk = s_spuWorker.thread && !sceKernelGetThreadInfo(s_spuWorker.threadId, &worker);
+    if (workerOk) core = worker.lastExecutedCpuId;
+    PC_LOG("[thread-kernel] mainOk=%d mask=0x%x lastCore=%d runDelta=%llu "
+           "spuOk=%d mask=0x%x lastCore=%d runDelta=%llu\n",
+           mainOk, mainInfo.currentCpuAffinityMask, mainInfo.lastExecutedCpuId,
+           (unsigned long long)(mainOk && lastMainRun ? mainInfo.runClocks - lastMainRun : 0),
+           workerOk, worker.currentCpuAffinityMask, worker.lastExecutedCpuId,
+           (unsigned long long)(workerOk && lastWorkerRun ? worker.runClocks - lastWorkerRun : 0));
+    if (mainOk) lastMainRun = mainInfo.runClocks;
+    if (workerOk) lastWorkerRun = worker.runClocks;
+    int logThread = PC_VitaLogThreadId();
+    SceKernelThreadInfo logger = {.size = sizeof(logger)};
+    if (logThread > 0 && !sceKernelGetThreadInfo(logThread, &logger)) {
+        PC_LOG("[thread-logger] mask=0x%x lastCore=%d runDelta=%llu\n",
+               logger.currentCpuAffinityMask, logger.lastExecutedCpuId,
+               (unsigned long long)(lastLoggerRun ? logger.runClocks - lastLoggerRun : 0));
+        lastLoggerRun = logger.runClocks;
+    }
+    arm = scePowerGetArmClockFrequency();
+    gpu = scePowerGetGpuClockFrequency();
+#endif
+    double simHz = elapsed ? 1000000.0 * frames / elapsed : 0.0;
+    double presentHz = elapsed ? 1000000.0 * s_mcPresents / elapsed : 0.0;
+    unsigned underruns = s_spuUnderruns - prevUnderruns;
+    unsigned stallCount = s_spuFences - prevStalls;
+    unsigned requested = s_spuWorker.requested ? s_spuWorker.requested : SpuRequestedMode();
+    unsigned effective = s_spuWorker.effective ? s_spuWorker.effective : 1;
+    PC_LOG("[multicore] mode=%u/%u coreBusy=%d/%d/%d/%d cpu=%d gpu=%d simHz=%.2f presentHz=%.2f "
+           "frameMs=%.2f gpuWaitMs=%.2f limiterMs=%.2f windowUs=%llu\n",
+           requested, effective, cores[0], cores[1], cores[2], cores[3], arm, gpu,
+           simHz, presentHz, frameMs, gpuWaitMs, limiterMs, (unsigned long long)elapsed);
+    unsigned asyncBlocks = s_spuSubmitted - prevSubmit, syncBlocks = s_spuSyncBlocks - prevSync;
+    PC_LOG("[spu-worker] lastCore=%d queue=%u/%u submitted=%u doneTotal=%u syncBlocks=%u "
+           "workerUs=%llu idleUs=%llu fenceUs=%llu fenceStalls=%u underruns=%u sampleEnd=%llu\n",
+           core, depth, capacity, asyncBlocks, completed, syncBlocks,
+           (unsigned long long)(work - prevWork), (unsigned long long)(idle - prevIdle),
+           (unsigned long long)(s_spuFenceUs - prevFence), stallCount, underruns, (unsigned long long)lastSample);
+#ifdef VH_MULTICORE_V2
+    static unsigned prevComplete, prevRefills;
+    unsigned mixedAsync = completed - prevComplete, mixed = mixedAsync + syncBlocks;
+    PC_LOG("[spu-refill] asyncBlocks=%u syncBlocks=%u offloadPct=%.1f refills=%u outstandingPeak=%u "
+           "pcmReady=%u sinkLowAtService=%u maxServiceGapUs=%llu\n",
+           mixedAsync, syncBlocks, mixed ? 100.0 * mixedAsync / mixed : 0.0, s_refill.refills - prevRefills,
+           s_refill.peak, pcmReady, s_refill.sinkLow, (unsigned long long)s_refill.maxServiceGap);
+    prevComplete = completed;
+    prevRefills = s_refill.refills;
+    s_refill.peak = s_refill.sinkSamples = 0;
+    s_refill.maxServiceGap = 0;
+#endif
+    snprintf(s_mcOverlay[0], sizeof(s_mcOverlay[0]), "MODE %u/%u CORES %d %d %d %d CPU %d GPU %d",
+             requested, effective, cores[0], cores[1], cores[2], cores[3], arm, gpu);
+    snprintf(s_mcOverlay[1], sizeof(s_mcOverlay[1]), "SPU C%d Q%u WORK %.0f IDLE %.0f WAIT %.1f UND %u",
+             core, depth, (work - prevWork) / 1000.0, (idle - prevIdle) / 1000.0,
+             (s_spuFenceUs - prevFence) / 1000.0, underruns);
+    snprintf(s_mcOverlay[2], sizeof(s_mcOverlay[2]), "SIM %.1f PRESENT %.1f MAIN %.1f GXM %.1f",
+             simHz, presentHz, frameMs, gpuWaitMs);
+    previousReport = now;
+    prevWork = work; prevIdle = idle; prevFence = s_spuFenceUs;
+    prevSubmit = s_spuSubmitted; prevSync = s_spuSyncBlocks;
+    prevStalls = s_spuFences; prevUnderruns = s_spuUnderruns;
+    s_mcPresents = 0;
+}
+#endif
+
 /* Per-VSync top-up (from PC_SeqTick): keep the queue full, rendering silence when idle so the
  * stream never underruns. Each block is preceded by advancing the sequencer by exactly that
  * block's worth of samples, so the audio is the master clock. */
 void PC_SpuService(void) {
     static short block[SPU_BLOCK_FRAMES * 2];
+#ifdef VH_SPU_ASYNC
+    SpuCommitAsync(1);
+#endif
     PcProfileTime timer = PC_PROFILE_START();
     SpuEnsureAl();
+#ifdef VH_MULTICORE_V2
+    if (s_alReady && !(s_batchRefill && s_refillRecovering)) SpuRecycle();
+#else
     if (s_alReady) SpuRecycle();
+#endif
     PC_PROFILE_END(PCP_SPU_QUEUE, timer);
     if (!s_alReady) return;
+#ifdef VH_SPU_ASYNC
+    SpuStartAsync();
+#ifdef VH_MULTICORE_V2
+    if (s_batchRefill) {
+        uint64_t now = SpuNowUs();
+        uint64_t gap = s_refill.lastService ? now - s_refill.lastService : 0;
+        s_refill.lastService = now;
+        if (gap > s_refill.maxServiceGap) s_refill.maxServiceGap = gap;
+        SpuCheckRefillSink();
+        unsigned queued = SPU_NUM_BUFFERS - s_bufFreeCount;
+        if (!s_refill.sinkSamples || queued < s_refill.sinkLow) s_refill.sinkLow = queued;
+        s_refill.sinkSamples++;
+        SpuDispatchRefill();
+        return;
+    }
+#endif
+    ALint playing = 0;
+    alGetSourcei(s_source, AL_SOURCE_STATE, &playing);
+    if (s_started && playing == AL_STOPPED) s_spuUnderruns++;
+#endif
     while (s_bufFreeCount > 0) {
         ALuint buf = s_bufFree[--s_bufFreeCount];
         timer = PC_PROFILE_START();
         PC_SeqAdvanceSamples(SPU_BLOCK_FRAMES);
         PC_PROFILE_END(PCP_SPU_SEQ, timer);
+#ifdef VH_SPU_ASYNC
+        uint64_t firstSample = s_spuSampleCursor;
+        s_spuSampleCursor += SPU_BLOCK_FRAMES;
+        /* The last refill block has no subsequent sequencer dependency.
+         * Keep priming and underrun recovery synchronous. */
+        if (s_spuWorker.thread && s_spuWorker.effective > 1 && playing == AL_PLAYING && s_bufFreeCount == 0) {
+            ALint queued = 0, processed = 0;
+            alGetSourcei(s_source, AL_BUFFERS_QUEUED, &queued);
+            alGetSourcei(s_source, AL_BUFFERS_PROCESSED, &processed);
+            if (queued - processed >= 2) {
+                SpuDispatch(buf, firstSample);
+                break;
+            }
+        }
+        s_spuSyncBlocks++;
+#endif
         timer = PC_PROFILE_START();
         SpuRenderBlock(block, SPU_BLOCK_FRAMES);
         PC_PROFILE_END(PCP_SPU_MIX, timer);
-        timer = PC_PROFILE_START();
-        alBufferData(buf, AL_FORMAT_STEREO16, block,
-                     SPU_BLOCK_FRAMES * 2 * (int)sizeof(short), SPU_RATE);
-        PC_PROFILE_END(PCP_SPU_BUFFER, timer);
-        timer = PC_PROFILE_START();
-        alSourceQueueBuffers(s_source, 1, &buf);
-        PC_PROFILE_END(PCP_SPU_QUEUE, timer);
+        SpuQueueBlock(buf, block);
     }
     /* (Re)start whenever the source isn't playing but the queue is primed -- covers both the
      * initial start and recovery from an underrun (the queue was just refilled above). */
