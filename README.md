@@ -4,7 +4,17 @@ Vandal Hearts Vita is a native PS Vita port of the USA PlayStation release of Ko
 
 ## v0.1.0 Beta
 
-The beta candidate was tested on a physical Vita. The [beta pre-release](https://github.com/BabaHalwa/VandalHearts-Vita/releases/tag/v0.1.0-beta) provides the reviewed port source kit. The standalone Vita installer is held pending redistribution permission for the linked decompiled game code and clearance for the customized LiveArea artwork. The Windows converter source is in the kit. See the [publication review](docs/releases/vita-public-beta/PUBLICATION.md) for the scope of the downloads.
+The first standalone beta has been tested on a physical Vita. Visit the [v0.1.0 Beta release](https://github.com/BabaHalwa/VandalHearts-Vita/releases/tag/v0.1.0-beta) for downloads.
+
+### Downloads
+
+| File | Description |
+| --- | --- |
+| [VandalHearts.vpk](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts.vpk) | Standalone PS Vita installer |
+| [VandalHearts-FMV-Converter.zip](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts-FMV-Converter.zip) | Optional portable Windows x64 movie converter |
+| [Port source kit](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts-Vita-v0.1.0-beta-port-sources.zip) | Reviewed port sources and build tools |
+
+You must supply your own legally obtained USA game disc image and compatible BIOS font data.
 
 - Direct GXM hardware rendering at 640×480 in 4:3, or genuine 854×480 widescreen that shows more of the battlefield with original proportions.
 - PS1-compatible transparency and blending, faster dense transformation effects, and exact sampling for dialogue portraits.
@@ -17,9 +27,9 @@ Ordinary gameplay targets the original 30 FPS cadence. Heavy effects can slow it
 
 ## Install on Vita
 
-These steps apply to a locally built VPK or an approved standalone VPK. A standalone install needs no compiler, Python, WSL or VitaSDK.
+The standalone install needs no compiler, Python, WSL or VitaSDK.
 
-1. Use VitaShell on a homebrew-enabled Vita to install `VandalHearts.vpk` (title ID `VHRT00035`).
+1. Use VitaShell on a homebrew-enabled Vita to install [VandalHearts.vpk](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts.vpk) (title ID `VHRT00035`).
 2. Copy your legally obtained US Vandal Hearts raw BIN (2352-byte sectors, `SLUS-00447`) and compatible BIOS font input as shown below. A compatible `KROMDAT.BIN` can replace `scph5501.bin` in the same directory.
 3. Launch **Vandal Hearts**. If setup flags a file, correct it in VitaShell and choose **Circle** to retry when the app resumes, or relaunch. **Cross** exits setup.
 4. Press **START+SELECT** during gameplay to open settings. The app generates `vandalhearts.ini` when needed. Existing preferences survive an upgrade, and **Reset settings** restores the beta defaults.
@@ -35,7 +45,7 @@ ux0:data/vandalhearts/
 
 ### Optional hardware movies
 
-Original movies play directly from the BIN using MDEC, with no conversions required. The Windows x64 [FMV converter](docs/releases/vita-public-beta/CONVERTER.md) extracts the 16 movies from your BIN and verifies the resulting 320×240, 15 FPS MP4 files locally. When a portable build is available, unzip it, open the EXE, select the BIN and an output location, then copy the generated `movies` folder to `ux0:data/vandalhearts/`. The portable build needs no terminal or Python installation. The source kit includes the converter and its build recipes. You can also use the [Python CLI](platform/pc/tools/hdpack/vh_vita_movies.py) with FFmpeg and FFprobe supporting PSX STR and libx264.
+Original movies play directly from the BIN using MDEC, with no conversions required. The Windows x64 [FMV converter](docs/releases/vita-public-beta/CONVERTER.md) extracts the 16 movies from your BIN and verifies the resulting 320×240, 15 FPS MP4 files locally. Download the [portable converter](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts-FMV-Converter.zip), unzip it, open the EXE, select the BIN and an output location, then copy the generated `movies` folder to `ux0:data/vandalhearts/`. The portable build needs no terminal or Python installation. The source kit includes the converter and its build recipes. You can also use the [Python CLI](platform/pc/tools/hdpack/vh_vita_movies.py) with FFmpeg and FFprobe supporting PSX STR and libx264.
 
 Keep generated movies private. The game still reads the original XA audio from your BIN and falls back to MDEC when a replacement is missing or playback fails.
 
@@ -58,6 +68,6 @@ Install `build/VandalHearts.vpk` from that work directory for private use. The l
 
 ## Credits, licensing and reports
 
-Konami created Vandal Hearts. The original port work is covered by [GPL-2.0](LICENSE) within the scope of the [upstream notice](NOTICE). See [credits](CREDITS) for the upstream project and [Vita credits](docs/vita-credits.md) for libraries and implementation references. This project is unofficial.
+Konami created Vandal Hearts. The original port work is covered by [GPL-2.0](LICENSE) within the scope of the [upstream notice](NOTICE). See [credits](CREDITS) for the upstream project and [Vita credits](docs/vita-credits.md) for libraries and implementation references. This is an unofficial, non-commercial fan project, not affiliated with or endorsed by Konami or Sony. The GPL grant does not cover the underlying decompiled game code or original game material. Redistribution permissions for the combined executable and customized LiveArea artwork, and the bundled Microsoft runtime terms for the converter, remain unresolved. See the [publication review](docs/releases/vita-public-beta/PUBLICATION.md) for the original audit and licensing considerations. The reviewed port source kit is not complete corresponding source for the combined executable. Original disc images, BIOS data and converted cinematics are not included.
 
 Report reproducible problems on [GitHub Issues](https://github.com/BabaHalwa/VandalHearts-Vita/issues). Include the tag, Vita model, relevant settings, and the scene and steps needed to reproduce the issue. Share only relevant log excerpts after removing personal details. Keep original game and BIOS files, generated movies, saves and captures private.
