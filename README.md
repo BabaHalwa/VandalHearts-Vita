@@ -13,6 +13,7 @@ The first standalone beta has been tested on a physical Vita. Visit the [v0.1.0 
 | [VandalHearts.vpk](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts.vpk) | Standalone PS Vita installer |
 | [VandalHearts-FMV-Converter.zip](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts-FMV-Converter.zip) | Optional portable Windows x64 movie converter |
 | [Port source kit](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts-Vita-v0.1.0-beta-port-sources.zip) | Reviewed port sources and build tools |
+| [SHA256SUMS.txt](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/SHA256SUMS.txt) | SHA-256 checksums for all three packages |
 
 You must supply your own legally obtained USA game disc image and compatible BIOS font data.
 

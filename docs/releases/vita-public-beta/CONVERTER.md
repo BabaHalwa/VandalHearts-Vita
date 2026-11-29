@@ -1,6 +1,6 @@
 # Vandal Hearts FMV Converter for Windows
 
-The beta includes the converter source and build recipes. The tested portable ZIP remains private pending verification of its Microsoft runtime redistribution terms. The portable build instructions below apply when an approved build is available.
+Download [VandalHearts-FMV-Converter.zip](https://github.com/BabaHalwa/VandalHearts-Vita/releases/download/v0.1.0-beta/VandalHearts-FMV-Converter.zip). The source and build recipes are in the beta port source kit.
 
 1. Extract **VandalHearts-FMV-Converter.zip** and keep its folders together. Open **VandalHearts-FMV-Converter.exe**.
 2. Select your original USA Vandal Hearts raw BIN and an output location. Choose **Convert movies**.
