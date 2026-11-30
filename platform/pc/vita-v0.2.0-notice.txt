@@ -1,0 +1,15 @@
+Vandal Hearts Vita v0.2.0
+
+Use your own US Vandal Hearts raw BIN (SLUS-00447, 2352-byte sectors)
+at ux0:data/vandalhearts/game/Vandal Hearts (USA).bin. In the data
+directory, supply your own compatible scph5501.bin or KROMDAT.BIN.
+Converted movies under movies/ are optional. On a setup error, Circle
+retries and Cross exits.
+
+Konami / KCET created the original game. shao113 led the original
+decompilation, HalmyLyseas developed the PC port, and BabaHalwa
+developed the Vita port and its enhancements. See CREDITS.txt.
+
+The GPL notice covers original port work as described in NOTICE.txt.
+The executable links decompiled game code. This package does not
+establish redistribution rights for that code or any custom media.

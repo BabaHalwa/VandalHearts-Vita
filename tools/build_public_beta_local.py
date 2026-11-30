@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the private Vita beta from the port kit and a separately supplied game-source checkout."""
+"""Assemble the Vita port kit with a separately supplied game-source checkout."""
 import argparse
 import hashlib
 import io
@@ -65,6 +65,7 @@ def main():
     parser.add_argument("--game-source", required=True, type=Path)
     parser.add_argument("--work", required=True, type=Path)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--livearea", type=Path, help="Optional local approved v0.2.0 LiveArea files")
     args = parser.parse_args()
     repo, work = args.game_source.resolve(), args.work.resolve()
     try:
@@ -77,8 +78,14 @@ def main():
         work.mkdir(mode=0o700)
         project, build = work / "source", work / "build"
         assemble(repo, project)
+        v020 = (project / "platform/pc/vita-v0.2.0-notice.txt").is_file()
+        variant = ["-DVH_VITA_V020=ON" if v020 else "-DVH_VITA_PUBLIC_BETA=ON"]
+        if args.livearea:
+            if not v020:
+                raise ValueError("Custom LiveArea input requires the v0.2.0 port kit.")
+            variant.append("-DVH_V020_LIVEAREA_DIR=" + str(args.livearea.resolve()))
         subprocess.run(["cmake", "-S", str(project / "platform/pc"), "-B", str(build), "-G", "Ninja",
-                        "-DCMAKE_TOOLCHAIN_FILE=" + str(config), "-DVH_VITA_PUBLIC_BETA=ON"], check=True)
+                        "-DCMAKE_TOOLCHAIN_FILE=" + str(config), *variant], check=True)
         subprocess.run(["cmake", "--build", str(build), "-j", str(args.jobs)], check=True)
         print(build / "VandalHearts.vpk")
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:

@@ -9,6 +9,22 @@ int  PC_BattleSpeedGet(void);           /* effective speed: 1 outside battle (OS
 int  PC_BattleSpeedRaw(void);           /* the raw speed state, for diagnostics labels */
 void PC_BattleSpeedReset(void);         /* per-VSync: back to 1x whenever not in battle */
 void PC_BattleSpeedInput(unsigned int pad);   /* pad-2 L2/R2 rising edges step the speed */
+#ifdef VH_VITA_RC1
+void PC_BattleSpeedConfigure(void);
+void PC_BattleSpeedTouchPoll(int blocked);
+void PC_BattleSpeedArm(void);
+int PC_BattleSpeedTake(int waits);
+int PC_BattleSpeedSkipPresent(void);
+int PC_BattleSpeedBadge(void);
+#ifdef VH_VITA_RC2
+int PC_BattleSpeedSelectorOpen(void);
+void PC_BattleSpeedComposed(void);
+#endif
+void PC_BattleSpeedEndFrame(void);
+int PC_BattleAudioBusy(void);
+void PC_SpuMenuPause(int paused);
+void PC_XaMenuPause(int paused);
+#endif
 
 /* ---- pc_diag.c (env-gated diagnostics + the VH_SMOKE boot harness) ---- */
 void PC_DiagFrameEntry(int mode);       /* VH_FRAME_TIME: close the previous work/idle interval */

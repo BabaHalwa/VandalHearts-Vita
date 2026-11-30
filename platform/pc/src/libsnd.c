@@ -149,6 +149,11 @@ static ALCcontext *s_context = NULL;
 static Vab s_vabs[MAX_VAB];
 static Voice s_voices[MAX_VOICES];
 static short s_masterVolL = 0x7f, s_masterVolR = 0x7f;
+#ifdef VH_VITA_RC2
+float PC_PortCreditGain(void) {
+    return (s_masterVolL + s_masterVolR) * (1.0f / 254.0f);
+}
+#endif
 static const unsigned char *s_vagSizeTablePtr[MAX_VAB];
 
 /* Staging for the chunked VAB body: core/cd.c streams the .VB in fixed 90-sector chunks through

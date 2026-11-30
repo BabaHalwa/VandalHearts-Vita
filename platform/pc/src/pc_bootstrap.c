@@ -270,6 +270,9 @@ void PC_LoadIniConfig(void) {
 #endif
     while (f && fgets(line, sizeof(line), f)) {
         char *p = line, *eq, *key, *val, *end;
+#ifdef VH_VITA_RC2
+        if (!strncmp(p, "\xef\xbb\xbf", 3)) p += 3;
+#endif
         while (*p == ' ' || *p == '\t') p++;
         if (*p == ';' || *p == '#' || *p == '[' || *p == '\0' || *p == '\n' || *p == '\r') continue;
         eq = strchr(p, '=');

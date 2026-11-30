@@ -384,10 +384,15 @@ static void MovieStatus(void) {
     snprintf(movies, sizeof(movies), "%u / 16 found", found);
 }
 
+#ifdef VH_VITA_RC1
+static unsigned s_menuRevision = 1;
+unsigned PC_ReleaseMenuRevision(void) { return s_menuRevision; }
+#endif
+
 static int SettingAt(int row) {
     int i;
     for (i = 0; i < PC_ReleaseSettingCount(); ++i)
-        if (pcReleaseSettings[i].group == group && row-- == 0) return i;
+        if (pcReleaseSettings[i].group == group && PC_ReleaseSettingVisible(i) && row-- == 0) return i;
     return -1;
 }
 
@@ -432,6 +437,11 @@ const char *PC_ReleaseMenuRow(int row, const char **value) {
         static const char *const profiles[] = {"System-managed", "Battery Saver", "Performance", "Maximum"};
         choice = profiles[option];
     }
+#ifdef VH_VITA_RC1
+    else if (!strcmp(s->key, "VH_FPS_MODE")) choice = option == 1 ? "Quality" : option == 2 || option == 4 ? "Performance" : "Advanced INI";
+    else if (!strcmp(s->key, "VH_FF_SPEED")) choice = option ? "3x" : "2x";
+    else if (!strcmp(s->key, "VH_FF_SCOPE")) choice = option ? "Full battle" : "Battle animations";
+#endif
     else if (!strcmp(s->key, "VH_VITA_H264")) choice = option ? "Hardware H.264" : "Original MDEC";
     else if (!strcmp(s->key, "VH_THREADS")) choice = option == 0 ? "Single core" : option == 1 ? "Standard" : "Fourth core";
     else if (!strcmp(s->key, "VH_GXM_SCALE")) choice = option ? "640x480 HD" : "320x240 original";
@@ -465,12 +475,8 @@ static void SettingsInput(int b) {
     } else if ((b == OVL_BTN_LEFT || b == OVL_BTN_RIGHT) && i >= 0) {
         const PcReleaseSetting *s = &pcReleaseSettings[i];
         if (s->maximum == 0) return;
-        int lo = s->choices ? 0 : 1, hi = s->maximum;
-        int step = s->choices ? 1 : 16;
         if (edit < 0) edit = PC_ReleaseSettingValue(i);
-        edit += b == OVL_BTN_LEFT ? -step : step;
-        if (s->choices) { if (edit < lo) edit = hi; if (edit > hi) edit = lo; }
-        else { if (edit < lo) edit = lo; if (edit > hi) edit = hi; }
+        edit = PC_ReleaseSettingStep(i, edit, b == OVL_BTN_LEFT ? -1 : 1);
         snprintf(message, sizeof(message), "Circle: save   Cross: cancel change");
     } else if (b == OVL_BTN_CIRCLE) {
         if (group < 0) {
@@ -537,6 +543,9 @@ static void overlayOpen(void) {
 }
 
 void PC_OverlayToggle(void) {
+#ifdef VH_VITA_RC1
+    ++s_menuRevision;
+#endif
     if (s_open) s_open = 0;
     else        overlayOpen();
 }
@@ -788,6 +797,9 @@ static void confirmInput(int b) {
 
 void PC_OverlayInput(int b) {
     if (!s_open) return;
+#ifdef VH_VITA_RC1
+    ++s_menuRevision;
+#endif
 #ifdef VH_VITA_RELEASE
     if (s_screen == OVL_SCREEN_SETTINGS) {
         SettingsInput(b);

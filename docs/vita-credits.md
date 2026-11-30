@@ -1,6 +1,6 @@
 # Vita port credits
 
-- Konami created the original PlayStation game. shao113 produced the matching decompilation, and HalmyLyseas developed the native PC port on which this Vita port is based.
+- Konami / KCET created the original PlayStation game. shao113 led the matching decompilation, HalmyLyseas developed the native PC port, and BabaHalwa developed the PS Vita port and enhancements.
 - VitaSDK and its community provide the toolchain and open Vita API headers. SDL2 supplies platform and Vita GXM integration. OpenAL Soft supplies the audio output library used by the port.
 - Martin Korth's PSX specifications and the psx-spx community document the original hardware behavior used to validate rendering and audio.
 - Prince of Persia Classic Vita and Raider Vita supplied AVPlayer handle and configuration references. Vita Media Player was a reference for AVPlayer frame and playback sequencing. CAPUnlocker and PSVshell are optional community system tools, distributed separately.

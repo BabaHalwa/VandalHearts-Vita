@@ -1,0 +1,9 @@
+# v0.2.0 source and redistribution
+
+The source kit contains original port work, build and reconstruction tools, and SHA-verified deltas for a separately supplied upstream checkout. It excludes original game and BIOS data, the upstream game-source tree, custom LiveArea media and private audio. See the [upstream notice](../../../NOTICE) and [GPL-2.0 license](../../../LICENSE) for the scope of the original port license.
+
+The Vita executable still links decompiled Konami code. The original source kit architecture omits those files. Complete corresponding source for the combined executable cannot be offered through this kit, and permission to redistribute the linked game code, any residual game material and the custom LiveArea art remains unverified. Audit the exact linked dependency sources and applicable license terms before offering the combined binary. [GPL-2.0 section 3](https://opensource.org/license/gpl-2-0)
+
+The local release candidate keeps the approved LiveArea appearance and ships the visual opening credit without the replacement audio. The separate audio-enabled build is private pending authorization.
+
+The unchanged portable Windows FMV converter includes dependency notices, FFmpeg and x264 sources, and build recipes. The additional Microsoft runtime redistribution terms remain open, as recorded in the [Beta publication review](../vita-public-beta/PUBLICATION.md). Availability of a prior package does not resolve the rights for this release.

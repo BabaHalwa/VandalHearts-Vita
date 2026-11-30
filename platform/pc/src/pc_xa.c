@@ -256,3 +256,19 @@ void PC_XaService(void) {
     }
     PC_PROFILE_END(PCP_XA_QUEUE, timer);
 }
+
+#ifdef VH_VITA_RC1
+void PC_XaMenuPause(int paused) {
+    static int resume;
+    if (!s_source) return;
+    if (paused) {
+        ALint state = 0;
+        alGetSourcei(s_source, AL_SOURCE_STATE, &state);
+        resume = state == AL_PLAYING;
+        if (resume) alSourcePause(s_source);
+    } else if (resume) {
+        alSourcePlay(s_source);
+        resume = 0;
+    }
+}
+#endif

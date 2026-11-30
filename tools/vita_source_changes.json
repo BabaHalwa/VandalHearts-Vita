@@ -4338,9 +4338,207 @@
     ]
   },
   {
+    "path": "src/core/engine.c",
+    "upstream_sha256": "93a4c638d0c8c91099f5138ab2b6e0f985290b9628459a58c3aca158f0482eb2",
+    "vita_sha256": "57047c33d0e58b65d81f188122378b6270f90bbf11fdec9746b84bacd7d854f9",
+    "edits": [
+      [
+        17,
+        17,
+        [
+          576,
+          "#ifdef VH_VITA_60FPS\n",
+          "#include \"pc_vita_fps.h\"\n",
+          726,
+          "static unsigned FpsScene(int drewField, int drewOverhead, unsigned *category, const char **blocked) {\n",
+          70,
+          "   int battle = PC_InActiveBattle(), i;\n",
+          72,
+          73,
+          "   if (gState.primary == STATE_MOVIE) { *blocked = \"FMV\"; return 0; }\n",
+          "   if (gState.vsyncMode != 2) { *blocked = \"original cadence\"; return 0; }\n",
+          "   if ((!battle && !scripted) || gState.primary == STATE_27) {\n",
+          "      *blocked = \"outside a supported battle or scripted scene\";\n",
+          "      return 0;\n",
+          730,
+          "   if (drewOverhead || gOverheadMapState) *category |= PC_FPS_SCREEN_SPACE;\n",
+          "   if (!drewField || gState.fieldRenderingDisabled) *category |= PC_FPS_UI;\n",
+          "   if (scripted || gState.inEvent) *category |= PC_FPS_CUTSCENE;\n",
+          "   else if (gIsEnemyTurn || gPlayerControlSuppressed) *category |= PC_FPS_COMBAT;\n",
+          "   for (i = 0; i < OBJ_DATA_CT; i++) {\n",
+          "      const Object *obj = &gObjectArray[i];\n",
+          "      switch (obj->functionIndex) {\n",
+          "      case OBJF_FULLSCREEN_IMAGE: *blocked = \"full-screen image\"; return 0;\n",
+          "      case OBJF_MSGBOX_TEXT:\n",
+          "      case OBJF_MSGBOX_PORTRAIT: *category |= PC_FPS_DIALOGUE; break;\n",
+          "      case 705: case OBJF_MID_BATTLE_TRANSFORMATION: case 743: case 744:\n",
+          "         *category |= PC_FPS_TRANSFORM; break;\n",
+          729,
+          730,
+          "   return (1u + ((unsigned)gState.primary << 16) +\n",
+          "           ((unsigned)(scripted ? gState.scene : 0) << 8) + gState.mapNum) |\n",
+          "          ((*category & PC_FPS_SCREEN_SPACE) ? 0x80000000u : 0);\n",
+          732
+        ]
+      ],
+      [
+        216,
+        216,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "   PcFpsCamera camera;\n",
+          "   if (g_pcTargetFps == 60 || g_pcFpsDiag) {\n",
+          "      PC_FpsReadCamera(&camera);\n",
+          "      camera.yaw = gCameraRotation.vy;\n",
+          "      camera.pitch = gCameraRotation.vx;\n",
+          730,
+          576
+        ]
+      ],
+      [
+        233,
+        233,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "   if (g_pcTargetFps == 60 || g_pcFpsDiag) {\n",
+          "      unsigned category = 0;\n",
+          "      const char *blocked = NULL;\n",
+          "      unsigned scope = FpsScene(drewField, drewOverhead, &category, &blocked);\n",
+          "      PC_FpsEngineTick(&camera, gGraphicsPtr->dispEnv.disp.y, scope, category, blocked);\n",
+          730,
+          576,
+          "#ifdef VH_VITA_RC1\n",
+          "   { extern void PC_BattleSpeedArm(void); PC_BattleSpeedArm(); }\n",
+          576
+        ]
+      ],
+      [
+        246,
+        246,
+        [
+          "#ifdef VH_VITA_RC1\n",
+          "   { extern void PC_BattleSpeedEndFrame(void); PC_BattleSpeedEndFrame(); }\n",
+          576
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/graphics.c",
+    "upstream_sha256": "5ef630e778f7d6718c2c70b002c21ff06bb13d917e5b6eb82a23df473df7282f",
+    "vita_sha256": "63f4102e1beb299093476493138301d26d72c319dc6b5702401598c7d5767243",
+    "edits": [
+      [
+        9,
+        9,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "#include \"pc_vita_fps.h\"\n",
+          2035
+        ]
+      ],
+      [
+        1450,
+        1450,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "            PC_FpsAddTerrainPrim(ot + OT_SIZE - otz, poly, tileModel, faceIdx);\n",
+          2026
+        ]
+      ],
+      [
+        1451,
+        1451,
+        [
+          2035
+        ]
+      ],
+      [
+        1564,
+        1564,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "         PC_FpsAddTerrainPrim(ot + OT_SIZE - otz, poly, tileModel, faceIdx);\n",
+          2026
+        ]
+      ],
+      [
+        1565,
+        1565,
+        [
+          2035
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/main.c",
+    "upstream_sha256": "1b25547b0e33e5c9fe0264c6e3d4d1fd6237d17ae8db242441d8fe09eecacca3",
+    "vita_sha256": "625cfe90e40a052d02e66687b2ebd7e8fbdc2f8c1e42d273bf9b63929c31bacb",
+    "edits": [
+      [
+        54,
+        54,
+        [
+          "#ifdef VH_VITA_RC2\n",
+          "      if (gState.primary == STATE_TITLE_SCREEN) PC_ReleasePortCredit();\n",
+          1075
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "src/core/object.c",
+    "upstream_sha256": "0b9a0f3fb774e7125799fac626d237addce33f2ce345a380c77b59d87966f50e",
+    "vita_sha256": "b2dc591bf069f842e8cc0902c58ff3df59ade6e1dc4935edcf8f51728d185048",
+    "edits": [
+      [
+        13,
+        13,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "#include \"pc_vita_fps.h\"\n",
+          1577
+        ]
+      ],
+      [
+        190,
+        190,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "         if (g_pcTargetFps == 60) {\n",
+          "            unsigned category = obj->functionIndex == OBJF_BATTLE_MAP_CURSOR ? PC_FPS_CURSOR :\n",
+          "                                obj->functionIndex == OBJF_MSGBOX_TEXT ||\n",
+          "                                obj->functionIndex == OBJF_MSGBOX_PORTRAIT ? PC_FPS_DIALOGUE : 0;\n",
+          "            PC_FpsObject(i + 1, obj->functionIndex, category);\n",
+          1658,
+          1577
+        ]
+      ],
+      [
+        193,
+        193,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "   PC_FpsObject(0, 0, 0);\n",
+          1577
+        ]
+      ],
+      [
+        1111,
+        1111,
+        [
+          "#ifdef VH_VITA_60FPS\n",
+          "         PC_FpsMarkUnit(&ot[otIdx]);\n",
+          1577
+        ]
+      ]
+    ]
+  },
+  {
     "path": "platform/pc/src/libcd.c",
     "upstream_sha256": "b1ca56b45490464154cfb883dc96d0d578c0607e83eb61a3546a3b48ea2010f1",
-    "vita_sha256": "ece58ff1c1b2307005f6d2555cd4262058f80786a3e4c7d8c59e129d7a9c2702",
+    "vita_sha256": "2e808b10fe391f78d54640a6e85c1853b8d3668d6ada8f13c230d315ebd0f81a",
     "edits": [
       [
         10,
@@ -4386,6 +4584,11 @@
         295,
         296,
         ""
+      ],
+      [
+        362,
+        362,
+        "#ifdef VH_VITA_RC1\nint PC_BattleAudioBusy(void) {\n    extern int PC_XaSourceState(void);\n    int seeking = s_pendingReadUntilMs && !SDL_TICKS_PASSED(SDL_GetTicks(), s_pendingReadUntilMs);\n    return s_movieActive || seeking || s_xaStreaming || PC_XaSourceState() != 0;\n}\n#endif\n\n"
       ],
       [
         363,

@@ -248,7 +248,12 @@ PcProfileTime PC_ProfileBeginFrame(void) {
 void PC_ProfileFrame(PcProfileTime start, int movie) {
     unsigned i;
     PcProfileTime elapsed;
-    if (!start) return;
+    if (!start) {
+#ifdef VH_VITA_DIAGNOSTICS
+        PC_VitaLogEndBatch();
+#endif
+        return;
+    }
     elapsed = PC_ProfileNow() - start;
 #ifdef __vita__
     static PcProfileTime last[2];
@@ -302,7 +307,7 @@ void PC_ProfileFrame(PcProfileTime start, int movie) {
             "seedUpload","patchUpload","atlasFill","otDecode","otStage",
             "targetAcquire","driverQueue","endScene","gpuFinish","hiresSubmit","hiresPatch"
         };
-        for (unsigned i = PCP_AVPLAYER; i < PCP_COUNT; i++)
+        for (unsigned i = PCP_AVPLAYER; i < PCP_AVPLAYER + sizeof(details) / sizeof(*details); i++)
             if (s_profileCalls[i]) PC_LOG(" %s=%u/%u", details[i-PCP_AVPLAYER],
                                         (unsigned)s_profileTicks[i], s_profileCalls[i]);
 #ifdef VH_VITA_DIAGNOSTICS

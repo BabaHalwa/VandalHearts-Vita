@@ -15,6 +15,9 @@
 #include "pc_balance.h"
 #include "pc_overlay.h"
 #include "pc_profile.h"
+#ifdef VH_VITA_60FPS
+#include "pc_vita_fps.h"
+#endif
 
 /* PSX NTSC vblank rate, paced by a fractional-deadline accumulator (not the naive integer
  * 1000/60 ms, which runs ~4% fast). See docs/pc-port/subsystems/kernel.md, "VSync". */
@@ -182,11 +185,28 @@ static unsigned int pc_pad_read(void) {
 #ifdef VH_VITA_RELEASE
 #include "pc_release_settings.h"
 static int releaseMovie, startPulse, startChord;
+#ifdef VH_VITA_RC1
+#include "pc_vita_log.h"
+static int s_samplingOptions;
+#ifdef VH_VITA_RC2
+static unsigned s_creditButtons;
+void PC_ReleaseSuppressCreditSkip(void) {
+    s_creditButtons = PADstart | PADRright | PADRdown;
+    startChord = 1;
+    startPulse = 0;
+    s_nextVBlankMs = SDL_GetTicks();
+}
+#endif
+#endif
 #endif
 static unsigned int PC_OverlayFilterPad(unsigned int raw) {
     static unsigned int prev = 0;
     static int chordLatch = 0;
     static unsigned int swallow = 0;             /* buttons held at close, masked until released */
+#ifdef VH_VITA_RC2
+    s_creditButtons &= raw;
+    raw &= ~s_creditButtons;
+#endif
     int wasOpen = PC_OverlayIsOpen();
     unsigned int lo = raw & 0xFFFFu;
     int selHeld   = (lo & PADselect) != 0;
@@ -206,6 +226,12 @@ static unsigned int PC_OverlayFilterPad(unsigned int raw) {
     if (selHeld && startHeld) {                   /* chord: toggle once per press (latched) */
         if (!chordLatch) {
 #ifdef VH_VITA_RELEASE
+#ifdef VH_VITA_RC1
+            if (!s_samplingOptions) {
+                prev = raw;
+                return out & ~(unsigned)(PADstart | PADselect);
+            }
+#endif
             if (!releaseMovie) PC_OverlayToggle();
 #else
             PC_OverlayToggle();
@@ -218,6 +244,16 @@ static unsigned int PC_OverlayFilterPad(unsigned int raw) {
     if (selHeld) out &= ~(unsigned)(PADstart | PADselect);   /* SELECT gates START (movie-skip safe) */
 
     if (PC_OverlayIsOpen()) {
+#ifdef VH_VITA_RC1
+        static unsigned navPrevious, repeatAt;
+        unsigned nav = lo & (PADLup | PADLdown | PADLleft | PADLright), now = SDL_GetTicks();
+        if (nav != navPrevious) repeatAt = now + 300;
+        else if (nav && !(nav & (nav - 1)) && SDL_TICKS_PASSED(now, repeatAt)) {
+            newpress |= nav;
+            repeatAt = now + 85;
+        }
+        navPrevious = nav;
+#endif
         /* Forward one edge at a time; the overlay routes each per its current screen. Cross is
          * Back/Cancel inside the overlay (the SELECT+START chord remains the only full close). */
         if (newpress & PADLup)    PC_OverlayInput(OVL_BTN_UP);
@@ -292,6 +328,60 @@ int PC_ReleaseOptionsTick(int movie) {
     releaseMovie = movie;
     startPulse = 0;
     int wasOpen = PC_OverlayIsOpen();
+#ifdef VH_VITA_RC1
+    static int paused;
+    static Uint64 next, started, work, maxWork;
+    static unsigned frames, presented;
+    Uint64 begin = SDL_GetPerformanceCounter();
+    if (wasOpen) { extern void PC_GpuPumpEvents(void); PC_GpuPumpEvents(); }
+    s_samplingOptions = 1;
+    PadRead(0);
+    s_samplingOptions = 0;
+    int open = PC_OverlayIsOpen();
+    PC_BattleSpeedTouchPoll(movie || wasOpen || open);
+    if (!open) {
+        if (paused) {
+            PC_SpuMenuPause(0);
+            PC_XaMenuPause(0);
+            PC_ReleaseMenuEnd();
+            PC_FpsResetPresentation();
+            s_nextVBlankMs = SDL_GetTicks();
+            paused = 0;
+        }
+        return wasOpen;
+    }
+
+    Uint64 hz = SDL_GetPerformanceFrequency(), step = hz / 60;
+    if (!paused) {
+        PC_SpuMenuPause(1);
+        PC_XaMenuPause(1);
+        PC_FpsResetPresentation();
+        next = started = begin;
+        frames = presented = work = maxWork = 0;
+        paused = 1;
+    }
+    int drawn = PC_ReleaseDrawMenu();
+    Uint64 now = SDL_GetPerformanceCounter();
+    if (g_pcFpsDiag) {
+        work += now - begin;
+        if (maxWork < now - begin) maxWork = now - begin;
+        frames++;
+        presented += drawn;
+        if (now - started >= 2 * hz) {
+            PC_LOG("[fps-menu] presentsHz=%.2f workMsAvg=%.2f workMsMax=%.2f\n",
+                   (double)hz * presented / (now - started),
+                   (1000.0 / hz) * work / frames, (1000.0 / hz) * maxWork);
+            started = now;
+            frames = presented = work = maxWork = 0;
+        }
+    }
+    next += step;
+    if (next > now) {
+        unsigned sleep = 1000 * (next - now) / hz;
+        if (sleep) SDL_Delay(sleep);
+    } else if (now - next >= step) next = now;
+    return 1;
+#else
     PadRead(0);
     if (PC_OverlayIsOpen()) {
         PC_ReleaseDrawMenu();
@@ -299,6 +389,7 @@ int PC_ReleaseOptionsTick(int movie) {
         return 1;
     }
     return wasOpen;
+#endif
 }
 #endif
 
@@ -333,16 +424,39 @@ int VSync(int mode) {
 #endif
     /* Divide the per-tick idle wait by the speed factor so N whole ticks fit the wall-clock of one --
      * outside battle PC_BattleSpeedGet() returns 1 (no-op). */
-    double frameMs = FRAME_MS_F / (double)PC_BattleSpeedGet();
+#ifdef VH_VITA_RC1
+    static int lastSpeed = 1;
+    int speed = PC_BattleSpeedTake(waits);
+    if (speed != lastSpeed) {
+        s_nextVBlankMs = SDL_GetTicks();
+        lastSpeed = speed;
+    }
+#else
+    int speed = PC_BattleSpeedGet();
+#endif
+    double frameMs = FRAME_MS_F / (double)speed;
     /* One consolidated deadline per call, absorbing sub-frame overshoot in the remaining budget; only
      * a full frame of lateness resyncs. See docs/pc-port/subsystems/kernel.md, "VSync". */
     {
         double totalMs = frameMs * waits;
-        Uint32 now = SDL_GetTicks();
+        double now = SDL_GetTicks();
         s_nextVBlankMs += totalMs;
-        if ((double)now < s_nextVBlankMs) {
+#ifdef VH_VITA_60FPS
+        if (g_pcTargetFps == 60 || g_pcFpsDiag) {
+            PC_FpsWaitForOriginalTick(s_nextVBlankMs, frameMs, waits == 2 && speed == 1);
+            /* Keep the original deadline and late-resync decision. */
+            if (now < s_nextVBlankMs) now = SDL_min((double)SDL_GetTicks(), s_nextVBlankMs);
+        }
+#endif
+        if (now < s_nextVBlankMs) {
             PcProfileTime delayStart = PC_PROFILE_START();
+#ifdef VH_VITA_60FPS
+            Uint32 fpsIdleStart = g_pcFpsDiag ? SDL_GetTicks() : 0;
+#endif
             PC_DiagIdleDelay((unsigned)(s_nextVBlankMs - now));   /* SDL_Delay, timed under VH_FRAME_TIME */
+#ifdef VH_VITA_60FPS
+            if (g_pcFpsDiag) PC_FpsNoteLimiter(SDL_GetTicks() - fpsIdleStart);
+#endif
             PC_PROFILE_END(PCP_DELAY, delayStart);
         } else if ((double)now - s_nextVBlankMs > totalMs) {
             s_nextVBlankMs = (double)now;     /* > one frame behind: genuine stall, resync */

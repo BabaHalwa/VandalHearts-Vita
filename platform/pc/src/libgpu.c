@@ -249,6 +249,21 @@ static void *s_otPtr[PC_OT_MAX_TOKENS];
 static unsigned char s_otIsBucket[PC_OT_MAX_TOKENS];
 #if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)
 static unsigned char s_otWorld[PC_OT_MAX_TOKENS];
+#ifdef VH_VITA_60FPS
+static unsigned short s_fpsDepth[PC_OT_MAX_TOKENS][4];
+static int s_fpsOtSize;
+static unsigned s_fpsKey[PC_OT_MAX_TOKENS];
+static unsigned char s_fpsCategory[PC_OT_MAX_TOKENS];
+static unsigned s_fpsOwner, s_fpsOrdinal, s_fpsObjectCategory;
+enum { FPS_OBJECT_SLOTS = 512 };
+
+void PC_FpsObject(unsigned slot, unsigned function, unsigned category) {
+    s_fpsOwner = slot && slot < FPS_OBJECT_SLOTS && function < 1024 ?
+                 (slot << 20) | (function << 10) : 0;
+    s_fpsOrdinal = 0;
+    s_fpsObjectCategory = category;
+}
+#endif
 enum { OT_WORLD = 1, OT_PANORAMA = 2, OT_FADE = 3, OT_PORTRAIT = 4 };
 #endif
 static u32 s_otTokens;      /* highest token minted this frame; 0 = none */
@@ -283,6 +298,15 @@ u32 PC_OtMint(void *p, int isBucket) {
     s_otIsBucket[s_otTokens] = (unsigned char)isBucket;
 #if defined(VH_VITA_WIDESCREEN) || defined(VH_WIDE_VALIDATE)
     s_otWorld[s_otTokens] = 0;
+#ifdef VH_VITA_60FPS
+    s_fpsDepth[s_otTokens][0] = 0;
+    s_fpsKey[s_otTokens] = 0;
+    s_fpsCategory[s_otTokens] = 0;
+    if (g_pcTargetFps == 60 && !isBucket && s_fpsOwner && s_fpsOrdinal < 1024) {
+        s_fpsKey[s_otTokens] = s_fpsOwner | s_fpsOrdinal++;
+        s_fpsCategory[s_otTokens] = s_fpsObjectCategory;
+    }
+#endif
 #endif
     return s_otTokens;
 }
@@ -305,6 +329,9 @@ unsigned int *ClearOTag(unsigned int *ot, int n) {
     /* Frame boundary: ClearOTag is always the head of the ClearOTag -> AddPrim* -> DrawOTag cycle
      * (every call site in src/ pairs it with a DrawOTag), so this is where the token registry resets. */
     PC_OtResetTokens();
+#ifdef VH_VITA_60FPS
+    s_fpsOtSize = n;
+#endif
     for (i = 0; i < n - 1; i++) slots[i] = PC_OtMint(&slots[i + 1], 1);
     slots[n - 1] = 0;   /* token 0 == end of chain */
     return ot;
@@ -328,6 +355,25 @@ void PC_VitaWideAddWorldPrim(void *bucket, void *packet) {
     u32 token = ((P_TAG *)bucket)->tag;
     if (token) s_otWorld[token] = OT_WORLD;
 }
+
+#ifdef VH_VITA_60FPS
+void PC_FpsMarkUnit(void *bucket) {
+    u32 token = ((P_TAG *)bucket)->tag;
+    if (g_pcTargetFps == 60 && token) s_fpsCategory[token] |= PC_FPS_UNIT;
+}
+
+void PC_FpsAddTerrainPrim(void *bucket, void *packet, const void *tile, unsigned face) {
+    PC_VitaWideAddWorldPrim(bucket, packet);
+    u32 token = ((P_TAG *)bucket)->tag;
+    if (g_pcTargetFps == 60 && token) {
+        /* Tile identity is used only as a key, never dereferenced by the worker. */
+        unsigned key = (unsigned)((uintptr_t)tile >> 2) * 16777619u ^ face;
+        s_fpsKey[token] = key | 0x80000000u;
+        s_fpsCategory[token] = PC_FPS_TERRAIN;
+        PC_FpsReadTerrainDepths(s_fpsDepth[token]);
+    }
+}
+#endif
 
 void PC_VitaWideAddPanoramaPrim(void *bucket, void *packet) {
     AddPrim(bucket, packet);
@@ -444,6 +490,12 @@ typedef struct {
     int page, clut;
     unsigned char r, g, b, textured, semi, abr, tile, type, empty;
     unsigned short patchEnd;
+#ifdef VH_VITA_60FPS
+    unsigned short depth[4];
+    unsigned short bucketDepth;
+    unsigned char category;
+    unsigned key;
+#endif
 #ifdef VH_VITA_WIDESCREEN
     unsigned char world;
 #endif
@@ -496,8 +548,7 @@ static void CountRange(int first, int end, VitaGpuResult reason) {
     if (reason != VITA_GPU_OK) PC_VitaGpuSoftware(reason,used);
 }
 
-static int VitaPatchBounds(int from, int to, RECT *patch, int requireStable) {
-    const RECT *clip = &s_drawEnv.clip;
+static int VitaPatchBounds(int from, int to, RECT *patch, int requireStable, const RECT *clip) {
     int left = clip->x + clip->w, top = clip->y + clip->h;
     int right = clip->x, bottom = clip->y;
     for (int i = from; i < to; i++) {
@@ -529,7 +580,7 @@ static int VitaPatchBounds(int from, int to, RECT *patch, int requireStable) {
     return 1;
 }
 
-static void DrawVitaCpuRangeWithCenter(int from, int to, int dense) {
+static void DrawVitaCpuRangeWithCenter(int from, int to, const RECT *densePatch) {
     RECT patch;
     int patched = 0;
     if (from == to) return;
@@ -537,21 +588,23 @@ static void DrawVitaCpuRangeWithCenter(int from, int to, int dense) {
     for (int i = from; i < to; i++) drawn += !s_vitaCommands[i].empty;
     if (!drawn) return;
     PC_VitaGpuSoftwareDraw(drawn);
-    VitaPatchBounds(from, to, &patch, 0);
+    if (densePatch) patch = *densePatch;
+    else VitaPatchBounds(from, to, &patch, 0, &s_drawEnv.clip);
     if (patch.w <= 0 || patch.h <= 0) return;
-    for (int i = from; i < to; i++) {
-        const VitaDrawCommand *c = &s_vitaCommands[i];
-        if (c->empty) continue;
-        if (c->textured && !PC_VitaGpuStableSource(c->page, c->clut) &&
-            !PC_VitaGpuResolveTexture(&c->ctx, c->verts, c->page, c->clut)) {
-            GPU_ACCESS(NULL, 0); /* a wrapped VRAM footprint requires the full resolve */
-            break;
+    /* Dense planning already proved every source is outside the draw pages. */
+    if (!densePatch) {
+        for (int i = from; i < to; i++) {
+            const VitaDrawCommand *c = &s_vitaCommands[i];
+            if (c->empty) continue;
+            if (c->textured && !PC_VitaGpuStableSource(c->page, c->clut) &&
+                !PC_VitaGpuResolveTexture(&c->ctx, c->verts, c->page, c->clut)) {
+                GPU_ACCESS(NULL, 0); /* a wrapped VRAM footprint requires the full resolve */
+                break;
+            }
         }
     }
 #ifdef VH_VITA_WIDESCREEN
-    if (dense) PC_VitaGpuDensePatchBounds(&s_drawEnv.clip, &patch);
-#else
-    (void)dense;
+    if (densePatch) PC_VitaGpuDensePatchBounds(&s_drawEnv.clip, &patch);
 #endif
     patched = PC_VitaGpuPatchBegin(&s_drawEnv.clip, &patch);
     if (!patched) GPU_ACCESS(&s_drawEnv.clip, 1);
@@ -569,7 +622,7 @@ static void DrawVitaCpuRangeWithCenter(int from, int to, int dense) {
     }
     if (patched) PC_VitaGpuPatchEnd(&patch);
 #ifdef VH_VITA_WIDESCREEN
-    if (dense) PC_VitaGpuDensePatchCenter(&s_drawEnv.clip);
+    if (densePatch) PC_VitaGpuDensePatchCenter(&s_drawEnv.clip);
 #endif
 }
 
@@ -585,8 +638,7 @@ static int ProjectedQuadIsDegenerate(const RVert v[4]) {
 
 /* Small ordered patches trade one mapped framebuffer round trip for several
  * blend scenes. Leave isolated draws and heavy pixel workloads on GXM. */
-static void PlanEffectPatches(int count, unsigned translucent) {
-    const int policy = TrcPatchPolicy();
+static void PlanEffectPatches(int count, unsigned translucent, int policy, const RECT *clip) {
     const int minEffects = policy == 2 ? 5 : 3;
     const int maxMembers = policy ? 112 : 64;
     const int maxPrimitivePixels = policy ? 2048 : 1024;
@@ -610,7 +662,7 @@ static void PlanEffectPatches(int count, unsigned translucent) {
             const int isEffect = cmd->textured && cmd->semi;
             if (!isEffect && ++bridge > 2) break;
             RECT box;
-            if (!VitaPatchBounds(end, end + 1, &box, 1)) break;
+            if (!VitaPatchBounds(end, end + 1, &box, 1, clip)) break;
             if (box.w > 0 && box.h > 0) {
                 int area = box.w * box.h;
                 if (area > maxPrimitivePixels || pixels + area > maxPatchPixels) break;
@@ -647,24 +699,26 @@ static void PlanEffectPatches(int count, unsigned translucent) {
 /* Opt-in experiment for effect-heavy and source-stable ordering tables.
  * Execute their exact native raster in one mapped patch instead of
  * bouncing between many native/HD scenes and local fallback patches. */
-static int DenseEffectPatch(int count, unsigned translucent) {
+static int DenseEffectPatch(int count, unsigned translucent, RECT *patch, const RECT *clip) {
     static int enabled = -1;
     if (enabled < 0) {
         const char *setting = getenv("VH_GXM_DENSE_EFFECT_PATCH");
         enabled = setting && !strcmp(setting, "1");
     }
     if (!enabled || count < 128 || count > 1024 || translucent < 24) return 0;
-    RECT patch;
-    if (!VitaPatchBounds(0, count, &patch, 1) || patch.w <= 0 || patch.h <= 0) return 0;
+    if (!VitaPatchBounds(0, count, patch, 1, clip) || patch->w <= 0 || patch->h <= 0) return 0;
     s_vitaCommands[0].patchEnd = count;
-    PC_VitaGpuDenseEffectPatch();
     return 1;
 }
 #endif
 typedef struct {
     unsigned token;
     RenderCtx ctx;
-    int page, abr, count;
+    int page, abr, count, patchesReady, dense;
+    RECT densePatch;
+#ifdef VH_VITA_60FPS
+    int patchInWorker, patchPolicy;
+#endif
     unsigned translucent;
     VitaGpuResult result;
 } VitaDrawPlan;
@@ -687,6 +741,9 @@ static VitaGpuResult DecodeVitaDraw(VitaDrawPlan *plan) {
     int steps = 0, count = 0;
     unsigned translucent = 0;
     RenderCtx ctx = plan->ctx;
+#ifdef VH_VITA_60FPS
+    int bucketIndex = 0;
+#endif
     while (token) {
         int bucket = 0, textured = 0, texture = page, clut = 0, semi, tile = 0;
         P_TAG *tag = PC_OtResolve(token, &bucket);
@@ -694,6 +751,11 @@ static VitaGpuResult DecodeVitaDraw(VitaDrawPlan *plan) {
         if (!tag || ++steps >= PC_OT_MAX_TOKENS) return VITA_GPU_PACKET;
 #ifdef VH_VITA_WIDESCREEN
         int world = s_otWorld[token];
+#endif
+#ifdef VH_VITA_60FPS
+        const unsigned short *depth = s_fpsDepth[token];
+        unsigned key = s_fpsKey[token], category = s_fpsCategory[token];
+        bucketIndex += bucket;
 #endif
         token = tag->tag;
         if (bucket) continue;
@@ -763,6 +825,14 @@ static VitaGpuResult DecodeVitaDraw(VitaDrawPlan *plan) {
 #ifdef VH_VITA_WIDESCREEN
         s_vitaCommands[count].world = world;
 #endif
+#ifdef VH_VITA_60FPS
+        s_vitaCommands[count].key = key;
+        s_vitaCommands[count].category = category;
+        if (g_pcTargetFps == 60 && world == OT_WORLD) {
+            if (depth[0]) memcpy(s_vitaCommands[count].depth, depth, sizeof(s_vitaCommands[count].depth));
+            s_vitaCommands[count].bucketDepth = 4 * SDL_max(0, s_fpsOtSize - bucketIndex + 5);
+        }
+#endif
         translucent += textured && semi && !s_vitaCommands[count].empty;
 #ifdef VH_MULTICORE_V2
         VitaDrawCommand *cmd = &s_vitaCommands[count];
@@ -789,12 +859,29 @@ static VitaGpuResult DecodeVitaDraw(VitaDrawPlan *plan) {
     return VITA_GPU_OK;
 }
 
+static void PrepareDrawPatches(VitaDrawPlan *plan, int policy) {
+    /* The worker builds the upcoming page before PutDrawEnv changes the
+     * main thread's active page. Keep patch bounds in the job's own clip. */
+    const RECT clip = {plan->ctx.clipX, plan->ctx.clipY, plan->ctx.clipW, plan->ctx.clipH};
+#ifdef VH_VITA_WIDESCREEN
+    plan->dense = DenseEffectPatch(plan->count, plan->translucent, &plan->densePatch, &clip);
+#endif
+    if (!plan->dense) PlanEffectPatches(plan->count, plan->translucent, policy, &clip);
+    plan->patchesReady = 1;
+}
+
 #ifdef VH_MULTICORE_V2
+#ifdef VH_VITA_60FPS
+static void FpsPrepareCommands(int budgeted);
+#endif
 static struct {
     SDL_Thread *thread;
     SDL_sem *request, *done;
     VitaDrawPlan input, plan;
     int tried, pending, stop;
+#ifdef VH_VITA_60FPS
+    int midpoint;
+#endif
     unsigned jobs, ready;
     Uint64 work, dispatch, wait, frequency;
     int threadId;
@@ -808,9 +895,20 @@ static int VitaRenderWorker(void *unused) {
     for (;;) {
         SDL_SemWait(s_renderPrep.request);
         if (s_renderPrep.stop) return 0;
+#ifdef VH_VITA_60FPS
+        if (s_renderPrep.midpoint) {
+            FpsPrepareCommands(0);
+            SDL_SemPost(s_renderPrep.done);
+            continue;
+        }
+#endif
         Uint64 start = SDL_GetPerformanceCounter();
         s_renderPrep.plan = s_renderPrep.input;
         s_renderPrep.plan.result = DecodeVitaDraw(&s_renderPrep.plan);
+#ifdef VH_VITA_60FPS
+        if (s_renderPrep.plan.result == VITA_GPU_OK && s_renderPrep.plan.patchInWorker)
+            PrepareDrawPatches(&s_renderPrep.plan, s_renderPrep.plan.patchPolicy);
+#endif
         s_renderPrep.work += SDL_GetPerformanceCounter() - start;
         SDL_SemPost(s_renderPrep.done);
     }
@@ -828,6 +926,9 @@ static void VitaRenderJoin(void) {
 static void VitaRenderShutdown(void) {
     if (s_renderPrep.thread) {
         VitaRenderJoin();
+#ifdef VH_VITA_60FPS
+        if (s_renderPrep.midpoint) SDL_SemWait(s_renderPrep.done);
+#endif
         s_renderPrep.stop = 1;
         SDL_SemPost(s_renderPrep.request);
         SDL_WaitThread(s_renderPrep.thread, NULL);
@@ -852,6 +953,11 @@ static void VitaRenderDispatch(VitaDrawPlan plan) {
         PC_LOG("[render-worker] enabled=%d\n", s_renderPrep.thread != NULL);
     }
     if (!s_renderPrep.thread || s_renderPrep.pending) return;
+#ifdef VH_VITA_60FPS
+    if (!PC_FpsCanCapture()) return;
+    plan.patchInWorker = g_pcTargetFps == 60 && !TrcBenchActive() && !TrcReplaying() && !TrcRecording();
+    plan.patchPolicy = TrcPatchPolicy();
+#endif
     Uint64 start = SDL_GetPerformanceCounter();
     s_renderPrep.input = plan;
     s_renderPrep.pending = 1;
@@ -940,6 +1046,333 @@ static VitaGpuResult StageWideCommands(int count) {
 }
 #endif
 
+#ifdef VH_VITA_60FPS
+enum { FPS_MATCH_SLOTS = 8192, FPS_MATCH_AMBIGUOUS = 0x8000 };
+/* Keep the ordered older packets and index newer packets by object/emit slot.
+ * The saved copy is independent of the next OT worker's output. */
+static struct {
+    VitaDrawCommand commands[SDL_arraysize(s_vitaCommands)];
+    unsigned short match[FPS_MATCH_SLOTS];
+    unsigned short emits[FPS_OBJECT_SLOTS];
+    int count, panorama;
+} s_fpsCommands[2];
+
+static unsigned FpsHash(unsigned hash, unsigned value) {
+    return (hash ^ value) * 16777619u;
+}
+
+static unsigned FpsMatchSlot(int page, unsigned key) {
+    unsigned slot = ((key ^ (key >> 16)) * 2654435761u) >> 19;
+    unsigned index;
+    while ((index = s_fpsCommands[page].match[slot] & ~FPS_MATCH_AMBIGUOUS) &&
+           s_fpsCommands[page].commands[index - 1].key != key)
+        slot = (slot + 1) & (FPS_MATCH_SLOTS - 1);
+    return slot;
+}
+
+static int FpsOpaqueCover(const VitaDrawCommand *c) {
+    if (c->textured || c->semi || c->empty) return 0;
+    const RVert *v = c->verts;
+    int x = c->ctx.ofsX - c->ctx.clipX, y = c->ctx.ofsY - c->ctx.clipY;
+    return c->ctx.clipW == 320 && c->ctx.clipH == 240 &&
+           v[0].x == v[2].x && v[1].x == v[3].x &&
+           v[0].y == v[1].y && v[2].y == v[3].y &&
+           v[0].x + x <= 0 && v[1].x + x >= 320 &&
+           v[0].y + y <= 0 && v[2].y + y >= 240;
+}
+
+unsigned PC_FpsSaveCommands(int page, int count, int capture) {
+    if (capture) {
+        memcpy(s_fpsCommands[page].commands, s_vitaCommands, count * sizeof(*s_vitaCommands));
+        memset(s_fpsCommands[page].match, 0, sizeof(s_fpsCommands[page].match));
+        memset(s_fpsCommands[page].emits, 0, sizeof(s_fpsCommands[page].emits));
+        s_fpsCommands[page].count = count;
+        s_fpsCommands[page].panorama = 0;
+    }
+    unsigned hash = 2166136261u;
+    for (int i = 0; i < count; ++i) {
+        const VitaDrawCommand *c = &s_vitaCommands[i];
+        if (capture && c->world == OT_PANORAMA) s_fpsCommands[page].panorama++;
+        if (capture && c->key) {
+            if (!(c->category & PC_FPS_TERRAIN)) {
+                unsigned slot = c->key >> 20, ordinal = (c->key & 1023) + 1;
+                if (s_fpsCommands[page].emits[slot] < ordinal) s_fpsCommands[page].emits[slot] = ordinal;
+            }
+            if (c->world != OT_PANORAMA) {
+                unsigned short *index = &s_fpsCommands[page].match[FpsMatchSlot(page, c->key)];
+                if (*index) *index |= FPS_MATCH_AMBIGUOUS;
+                else *index = i + 1;
+            }
+        }
+        if (c->empty) continue;
+        if (FpsOpaqueCover(c)) hash = 2166136261u;
+        hash = FpsHash(hash, c->type | c->semi << 8 | c->abr << 9 | c->world << 12);
+        hash = FpsHash(hash, c->r | c->g << 8 | c->b << 16);
+        hash = FpsHash(hash, (unsigned)c->page | (unsigned)c->clut << 16);
+        hash = FpsHash(hash, c->ctx.twMaskX | c->ctx.twMaskY << 5 | c->ctx.twOffX << 10 |
+                            c->ctx.twOffY << 15 | c->ctx.dither << 20);
+        for (int j = 0; j < 4; ++j) {
+            const RVert *v = &c->verts[j];
+            hash = FpsHash(hash, ((unsigned)(v->x + c->ctx.ofsX - c->ctx.clipX) & 0xffffu) |
+                                (unsigned)(v->y + c->ctx.ofsY - c->ctx.clipY) << 16);
+            hash = FpsHash(hash, (unsigned)v->u | (unsigned)v->v << 16);
+        }
+    }
+    return hash;
+}
+
+static int FpsSameMaterial(const VitaDrawCommand *a, const VitaDrawCommand *b) {
+    if (a->page != b->page || a->clut != b->clut) return 0;
+    for (int i = 0; i < 4; ++i)
+        if (a->verts[i].u != b->verts[i].u || a->verts[i].v != b->verts[i].v) return 0;
+    return 1;
+}
+
+static int64_t FpsArea(RVert a, RVert b, RVert c) {
+    return (int64_t)(b.x - a.x) * (c.y - a.y) - (int64_t)(b.y - a.y) * (c.x - a.x);
+}
+
+static unsigned FpsMatchCommand(int older, int newer, const VitaDrawCommand *a,
+                                RVert v[4], int rgb[3], int *matched) {
+    if (!a->key || a->world == OT_PANORAMA) return 0;
+    if (!(a->category & PC_FPS_TERRAIN)) {
+        unsigned slot = a->key >> 20;
+        if (s_fpsCommands[older].emits[slot] != s_fpsCommands[newer].emits[slot]) return 0;
+    }
+    unsigned index = s_fpsCommands[newer].match[FpsMatchSlot(newer, a->key)];
+    if (!index || (index & FPS_MATCH_AMBIGUOUS) ||
+        (s_fpsCommands[older].match[FpsMatchSlot(older, a->key)] & FPS_MATCH_AMBIGUOUS)) return 0;
+    const VitaDrawCommand *b = &s_fpsCommands[newer].commands[index - 1];
+    if (b->empty || a->type != b->type || a->world != b->world || a->semi != b->semi ||
+        a->abr != b->abr || a->category != b->category) return 0;
+    int cel = a->textured && !FpsSameMaterial(a, b);
+    if (cel && !(a->category & PC_FPS_UNIT)) return 0;
+    int offsetX = b->ctx.ofsX - b->ctx.clipX - (a->ctx.ofsX - a->ctx.clipX);
+    int offsetY = b->ctx.ofsY - b->ctx.clipY - (a->ctx.ofsY - a->ctx.clipY);
+    int dx = 0, dy = 0, distinct = 0;
+    for (int i = 0; i < 4; ++i) {
+        int x = b->verts[i].x + offsetX - a->verts[i].x;
+        int y = b->verts[i].y + offsetY - a->verts[i].y;
+        if (abs(x) > 96 || abs(y) > 96) return 0;
+        dx += x;
+        dy += y;
+    }
+    for (int i = 0; i < 4; ++i) {
+        int x = cel ? a->verts[i].x + dx / 4 : b->verts[i].x + offsetX;
+        int y = cel ? a->verts[i].y + dy / 4 : b->verts[i].y + offsetY;
+        v[i].x = PC_FpsHalfStep(a->verts[i].x, x);
+        v[i].y = PC_FpsHalfStep(a->verts[i].y, y);
+        distinct |= abs(x - a->verts[i].x) >= 2 || abs(y - a->verts[i].y) >= 2;
+    }
+    /* Keep folds that exist in both originals, while avoiding a tween that
+     * invents a new fold or flips the packet because emissions changed. */
+    for (int i = 0; i < 2; ++i) {
+        int64_t start = FpsArea(a->verts[i], a->verts[i+1], a->verts[i+2]);
+        int64_t finish = FpsArea(b->verts[i], b->verts[i+1], b->verts[i+2]);
+        int64_t middle = FpsArea(v[i], v[i+1], v[i+2]);
+        if (!cel && ((start > 0 && (finish <= 0 || middle <= 0)) ||
+                     (start < 0 && (finish >= 0 || middle >= 0)))) {
+            memcpy(v, a->verts, sizeof(a->verts));
+            return 0;
+        }
+    }
+    if (!a->textured) {
+        const int next[] = {b->r, b->g, b->b};
+        for (int i = 0; i < 3; ++i) {
+            int mid = PC_FpsHalfStep(rgb[i], next[i]);
+            distinct |= (mid >> 3) != (rgb[i] >> 3) && (mid >> 3) != (next[i] >> 3);
+            rgb[i] = mid;
+        }
+    }
+    *matched = 1;
+    if (!distinct) {
+        memcpy(v, a->verts, sizeof(a->verts));
+        rgb[0] = a->r; rgb[1] = a->g; rgb[2] = a->b;
+        return 0;
+    }
+    unsigned feature = a->category ? a->category : a->world == OT_WORLD || a->semi ? PC_FPS_EFFECT : PC_FPS_UI;
+    return feature | (cel ? PC_FPS_CEL : 0);
+}
+
+static int FpsProjectCommand(const VitaDrawCommand *c, const PcFpsProjection *projection, RVert v[4]) {
+    float x, y;
+    int distinct = 0;
+    if (c->depth[0]) {
+        for (int i = 0; i < 4; ++i) {
+            if (!PC_FpsMidpoint(projection, v[i].x, v[i].y, c->depth[i], &x, &y)) return -1;
+            v[i].x = SDL_lroundf(x);
+            v[i].y = SDL_lroundf(y);
+            distinct |= SDL_fabsf(x - c->verts[i].x) >= 1.0f || SDL_fabsf(y - c->verts[i].y) >= 1.0f;
+        }
+    } else {
+        float cx = (v[0].x + v[1].x + v[2].x + v[3].x) * 0.25f;
+        float cy = (v[0].y + v[1].y + v[2].y + v[3].y) * 0.25f;
+        if (!PC_FpsMidpoint(projection, cx, cy, c->bucketDepth, &x, &y)) return -1;
+        int dx = SDL_lroundf(x - cx), dy = SDL_lroundf(y - cy);
+        for (int i = 0; i < 4; ++i) { v[i].x += dx; v[i].y += dy; }
+        distinct = SDL_fabsf(x - cx) >= 1.0f || SDL_fabsf(y - cy) >= 1.0f;
+    }
+    return distinct;
+}
+
+typedef struct {
+    RVert verts[4];
+    unsigned short command;
+    unsigned char r, g, b, clip, repeat;
+} FpsPreparedPacket;
+
+static struct {
+    FpsPreparedPacket packets[SDL_arraysize(s_vitaCommands)];
+    PcFpsProjection projection;
+    unsigned generation, motion, workUs;
+    int older, newer, wide, yaw, pitch, project, count;
+    VitaGpuResult result;
+} s_fpsPrepared;
+
+static VitaGpuResult FpsBuildPrepared(int budgeted) {
+    int backdrop = 0, first = 0, terrainHeld = 0, count = 0;
+    unsigned motion = 0;
+    const int older = s_fpsPrepared.older, newer = s_fpsPrepared.newer, wide = s_fpsPrepared.wide;
+    const PcFpsProjection *projection = s_fpsPrepared.project ? &s_fpsPrepared.projection : NULL;
+    const int yaw = s_fpsPrepared.yaw, pitch = s_fpsPrepared.pitch;
+    if (!wide) {
+        for (int i = s_fpsCommands[older].count - 1; i >= 0; --i) {
+            if (!FpsOpaqueCover(&s_fpsCommands[older].commands[i])) continue;
+            first = i;
+            backdrop = 1;
+            break;
+        }
+    }
+    if (!backdrop && s_fpsCommands[older].panorama == 0) return VITA_GPU_FPS_BACKDROP;
+    for (int i = first; i < s_fpsCommands[older].count; ++i) {
+        if (budgeted && !(i & 31) && PC_FpsOutOfTime()) return VITA_GPU_STATE;
+        const VitaDrawCommand *c = &s_fpsCommands[older].commands[i];
+        const RenderCtx *ctx = &c->ctx;
+        int world = c->world == OT_WORLD, pano = c->world == OT_PANORAMA, fade = c->world == OT_FADE;
+        int left = c->left - ctx->clipX, right = c->right - ctx->clipX;
+        int top = c->top - ctx->clipY, bottom = c->bottom - ctx->clipY;
+        int margin = world || pano ? 96 : 16;
+        if (c->empty || right <= -margin || left >= 320 + margin ||
+            bottom <= -margin || top >= 240 + margin) continue;
+        RVert v[4];
+        memcpy(v, c->verts, sizeof(v));
+        int rgb[3] = {c->r, c->g, c->b};
+        int matched = 0;
+        unsigned changed = FpsMatchCommand(older, newer, c, v, rgb, &matched);
+        if (!matched && world && projection) {
+            int moved = FpsProjectCommand(c, projection, v);
+            if (moved < 0) {
+                if (c->depth[0] && right > -53 && left < 373 && bottom > 0 && top < 240 && ++terrainHeld > 8)
+                    return VITA_GPU_STATE;
+                memcpy(v, c->verts, sizeof(v));
+            } else if (moved) changed = PC_FPS_CAMERA | (c->depth[0] ? PC_FPS_TERRAIN : c->category);
+        }
+        if (pano) {
+            backdrop = 1;
+            for (int j = 0; j < 4; ++j) {
+                v[j].x -= yaw / 32;
+                v[j].y -= pitch / 64;
+            }
+            if (yaw / 32 || pitch / 64) changed = PC_FPS_CAMERA;
+        }
+        if (fade && wide) {
+            if (c->textured || v[0].x != 0 || v[2].x != 0 || v[1].x != 320 || v[3].x != 320 ||
+                v[0].y != 0 || v[1].y != 0 || v[2].y != 240 || v[3].y != 240) return VITA_GPU_PACKET;
+            v[0].x = v[2].x = -54;
+            v[1].x = v[3].x = 374;
+        }
+        int clip = 0;
+        if (wide && !world && !pano && !fade) {
+            int offset = ctx->ofsX - ctx->clipX;
+            for (int j = 0; j < 4; ++j)
+                clip |= v[j].x + offset < 0 || v[j].x + offset > 320;
+        }
+        FpsPreparedPacket *packet = &s_fpsPrepared.packets[count++];
+        memcpy(packet->verts, v, sizeof(v));
+        packet->command = i;
+        packet->r = rgb[0]; packet->g = rgb[1]; packet->b = rgb[2];
+        packet->clip = clip;
+        packet->repeat = pano && wide && PC_VitaWidePanoramaFirst(c->verts[0].x);
+        int wing = wide && (world || pano || fade) ? 53 : 0;
+        if (changed && right > -wing && left < 320 + wing && bottom > 0 && top < 240 &&
+            (FpsArea(v[0], v[1], v[2]) || FpsArea(v[1], v[2], v[3])))
+            motion |= changed | (c->semi ? PC_FPS_BLEND : 0);
+    }
+    s_fpsPrepared.count = count;
+    s_fpsPrepared.motion = motion;
+    return !backdrop ? VITA_GPU_FPS_BACKDROP : motion ? VITA_GPU_OK : VITA_GPU_EMPTY;
+}
+
+static void FpsPrepareCommands(int budgeted) {
+    Uint64 start = SDL_GetPerformanceCounter();
+    s_fpsPrepared.motion = 0;
+    s_fpsPrepared.result = FpsBuildPrepared(budgeted);
+    s_fpsPrepared.workUs = (SDL_GetPerformanceCounter() - start) * 1000000 / SDL_GetPerformanceFrequency();
+}
+
+int PC_FpsCanCapture(void) {
+    if (!s_renderPrep.midpoint) return 1;
+    if (SDL_SemTryWait(s_renderPrep.done) != 0) return 0;
+    s_renderPrep.midpoint = 0;
+    return 1;
+}
+
+static void FpsSetJob(int older, int newer, unsigned generation, const PcFpsProjection *projection,
+                      int yaw, int pitch, int wide) {
+    s_fpsPrepared.older = older;
+    s_fpsPrepared.newer = newer;
+    s_fpsPrepared.generation = generation;
+    s_fpsPrepared.yaw = yaw;
+    s_fpsPrepared.pitch = pitch;
+    s_fpsPrepared.wide = wide;
+    s_fpsPrepared.project = projection != NULL;
+    if (projection) s_fpsPrepared.projection = *projection;
+}
+
+void PC_FpsPrepareAsync(int older, int newer, unsigned generation, const PcFpsProjection *projection,
+                        int yaw, int pitch, int wide) {
+    if (!s_renderPrep.thread || s_renderPrep.pending || !PC_FpsCanCapture()) return;
+    FpsSetJob(older, newer, generation, projection, yaw, pitch, wide);
+    s_renderPrep.midpoint = 1;
+    SDL_SemPost(s_renderPrep.request);
+}
+
+int PC_FpsReady(int older, int newer, unsigned generation, const PcFpsProjection *projection,
+                int yaw, int pitch, int wide, VitaGpuResult *result, unsigned *motion, unsigned *workUs) {
+    if (!PC_FpsCanCapture()) return 0;
+    if (s_fpsPrepared.generation != generation || s_fpsPrepared.older != older ||
+        s_fpsPrepared.newer != newer || s_fpsPrepared.wide != wide) {
+        FpsSetJob(older, newer, generation, projection, yaw, pitch, wide);
+        FpsPrepareCommands(1);
+    }
+    *result = s_fpsPrepared.result;
+    *motion = s_fpsPrepared.motion;
+    *workUs = s_fpsPrepared.workUs;
+    return 1;
+}
+
+VitaGpuResult PC_FpsStagePrepared(void) {
+    for (int i = 0; i < s_fpsPrepared.count; ++i) {
+        if (!(i & 15) && PC_FpsOutOfTime()) return VITA_GPU_STATE;
+        const FpsPreparedPacket *p = &s_fpsPrepared.packets[i];
+        const VitaDrawCommand *c = &s_fpsCommands[s_fpsPrepared.older].commands[p->command];
+        int pano = c->world == OT_PANORAMA;
+        VitaGpuResult result = PC_FpsQueue(&c->ctx, p->verts, c->verts, p->r, p->g, p->b,
+                                          c->textured, c->page, c->clut, c->semi, c->abr,
+                                          pano, c->world == OT_PORTRAIT, p->clip);
+        if (result != VITA_GPU_OK && result != VITA_GPU_EMPTY) return result;
+        if (!p->repeat) continue;
+        RVert verts[4];
+        memcpy(verts, p->verts, sizeof(verts));
+        for (int j = 0; j < 4; ++j) verts[j].x -= WIDE_PANORAMA_PERIOD;
+        result = PC_FpsQueue(&c->ctx, verts, c->verts, c->r, c->g, c->b,
+                             c->textured, c->page, c->clut, c->semi, c->abr, 1, 0, 0);
+        if (result != VITA_GPU_OK && result != VITA_GPU_EMPTY) return result;
+    }
+    return VITA_GPU_OK;
+}
+#endif
+
 static VitaGpuResult TryVitaDraw(unsigned int token) {
     PcProfileTime core = PC_PROFILE_START();
     const int benchmark = TrcHardwareReplay();
@@ -966,11 +1399,15 @@ static VitaGpuResult TryVitaDraw(unsigned int token) {
         PC_PROFILE_END(PCP_GXM_DRAW_CORE, core);
         return useGpu ? plan.result : VITA_GPU_STATE;
     }
-    int count = plan.count, dense = 0;
-#ifdef VH_VITA_WIDESCREEN
-    dense = DenseEffectPatch(count, plan.translucent);
+    int count = plan.count;
+#ifdef VH_VITA_60FPS
+    PC_FpsCaptureDraw(&s_drawEnv.clip, count);
 #endif
-    if (!dense) PlanEffectPatches(count, plan.translucent);
+    if (!plan.patchesReady) PrepareDrawPatches(&plan, TrcPatchPolicy());
+    int dense = plan.dense;
+#ifdef VH_VITA_WIDESCREEN
+    if (dense) PC_VitaGpuDenseEffectPatch();
+#endif
     PC_PROFILE_END(PCP_OT_DECODE, decode);
     /* Defer adjacent software work until the next actual GPU submission.
      * Atlas staging can run ahead because it excludes writes to this draw page. */
@@ -982,7 +1419,7 @@ static VitaGpuResult TryVitaDraw(unsigned int token) {
             end = s_vitaCommands[first].patchEnd;
             RECT combined;
             if (cpuFirst < first &&
-                (!VitaPatchBounds(cpuFirst, end, &combined, 1) ||
+                (!VitaPatchBounds(cpuFirst, end, &combined, 1, &s_drawEnv.clip) ||
                  (combined.w > 0 && combined.h > 0 && combined.w * combined.h > (TrcPatchPolicy() ? 8192 : 4096)))) {
                 DrawVitaCpuRange(cpuFirst, first);
                 cpuFirst = first;
@@ -1040,7 +1477,7 @@ static VitaGpuResult TryVitaDraw(unsigned int token) {
         if (benchmark && PC_VitaGpuBenchFailed()) return VITA_GPU_SUBMIT;
         RECT patch;
         int mergeCpu = cpuFirst < first && end > first && end < count &&
-            end - first <= 4 && VitaPatchBounds(cpuFirst, end, &patch, 1) &&
+            end - first <= 4 && VitaPatchBounds(cpuFirst, end, &patch, 1, &s_drawEnv.clip) &&
             (patch.w <= 0 || patch.h <= 0 || patch.w * patch.h <= 256);
         if (end > first && !mergeCpu) {
             DrawVitaCpuRange(cpuFirst, first);
@@ -1063,7 +1500,7 @@ static VitaGpuResult TryVitaDraw(unsigned int token) {
         }
         first = end;
     }
-    DrawVitaCpuRangeWithCenter(cpuFirst, count, dense);
+    DrawVitaCpuRangeWithCenter(cpuFirst, count, dense ? &plan.densePatch : NULL);
     PC_PROFILE_END(PCP_GXM_DRAW_CORE, core);
 #ifdef VH_VITA_WIDESCREEN
     if (PC_VitaWideBegin(&s_drawEnv.clip)) {

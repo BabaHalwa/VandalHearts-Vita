@@ -31,6 +31,17 @@
 #include "pc_overlay.h"
 #ifdef VH_VITA_RELEASE
 #include "pc_release_settings.h"
+#ifdef VH_VITA_RC1
+#include <psp2/display.h>
+#include "pc_etc_internal.h"
+#include "pc_vita_fps.h"
+#include "pc_ff_policy.h"
+#ifdef VH_VITA_RC2
+#include <AL/al.h>
+#include <AL/alc.h>
+#include "pc_credit_timing.h"
+#endif
+#endif
 #endif
 #include "pc_movie_subs.h"
 #ifdef VH_VITA_H264
@@ -395,7 +406,98 @@ static void ovlBlend(int w, int h, int X, int Y, int r, int g, int b, int a) {
     o[2] = (unsigned char)((o[2] * (255 - a) + b * a) / 255);
 }
 
+#ifdef VH_VITA_RC1
+enum { UI_ATLAS_W = 128, UI_ATLAS_H = 64, UI_MENU_VERTS = 8192 };
+static SDL_Texture *s_uiFont;
+static SDL_Vertex s_menuVertices[UI_MENU_VERTS];
+static int s_menuVertexCount, s_buildingMenu;
+
+static int UiFontReady(void) {
+    if (s_uiFont) return 1;
+    Uint32 pixels[UI_ATLAS_W * UI_ATLAS_H] = {0};
+    for (unsigned ch = 1; ch < 128; ++ch) {
+        unsigned char rows[7];
+        int x = (ch % 16) * 8, y = (ch / 16) * 8;
+        glyphRows(ch, rows);
+        for (int row = 0; row < 7; ++row)
+            for (int col = 0; col < 5; ++col)
+                if (rows[row] & (16 >> col)) pixels[(y + row) * UI_ATLAS_W + x + col] = UINT32_MAX;
+    }
+    pixels[0] = UINT32_MAX;
+    s_uiFont = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC,
+                                 UI_ATLAS_W, UI_ATLAS_H);
+    if (!s_uiFont) return 0;
+    if (!SDL_UpdateTexture(s_uiFont, NULL, pixels, UI_ATLAS_W * sizeof(Uint32)) &&
+        !SDL_SetTextureScaleMode(s_uiFont, SDL_ScaleModeNearest) &&
+        !SDL_SetTextureBlendMode(s_uiFont, SDL_BLENDMODE_BLEND)) return 1;
+    SDL_DestroyTexture(s_uiFont);
+    s_uiFont = NULL;
+    return 0;
+}
+
+static void UiQuad(SDL_Vertex *vertices, int *count, int limit, int x, int y, int w, int h,
+                   SDL_Color color, int glyph) {
+    if (*count + 6 > limit) return;
+    static const unsigned char corners[] = {0, 1, 2, 1, 2, 3};
+    for (int i = 0; i < 6; ++i) {
+        int j = corners[i], right = j & 1, bottom = j >> 1;
+        float u = glyph ? ((glyph % 16) * 8 + right * 5) / (float)UI_ATLAS_W : 0.5f / UI_ATLAS_W;
+        float v = glyph ? ((glyph / 16) * 8 + bottom * 7) / (float)UI_ATLAS_H : 0.5f / UI_ATLAS_H;
+        vertices[(*count)++] = (SDL_Vertex){{x + right * w, y + bottom * h}, color, {u, v}};
+    }
+}
+
+static void UiText(SDL_Vertex *vertices, int *count, int limit, int x, int y, int scale,
+                   const char *text, SDL_Color color) {
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p, x += 6 * scale) {
+        if (*p == ' ') continue;
+        UiQuad(vertices, count, limit, x, y, 5 * scale, 7 * scale, color, *p < 128 ? *p : '?');
+    }
+}
+
+void PC_DrawBattleSpeedBadge(void) {
+    int mode = PC_BattleSpeedBadge();
+    if (!mode || !s_renderer || !UiFontReady()) return;
+    int open = PC_BattleSpeedSelectorOpen();
+    static SDL_Vertex vertices[256];
+    static int count, previous;
+    if (previous != (mode | (open << 2))) {
+        previous = mode | (open << 2);
+        count = 0;
+        SDL_Color tint = mode == 1 ? (SDL_Color){190,190,188,175} :
+                         mode == 2 ? (SDL_Color){142,216,183,235} : (SDL_Color){236,187,122,235};
+        if (open) {
+            UiQuad(vertices, &count, SDL_arraysize(vertices), PC_FF_MENU_X, PC_FF_MENU_Y,
+                   3 * PC_FF_OPTION_W, PC_FF_OPTION_H, (SDL_Color){23,26,32,240}, 0);
+            const char *const labels[] = {"OFF", "2X", "3X"};
+            for (int i = 0; i < 3; ++i) {
+                int x = PC_FF_MENU_X + i * PC_FF_OPTION_W;
+                SDL_Color fg = i + 1 == mode ? (SDL_Color){241,222,182,255} :
+                                                (SDL_Color){205,211,215,255};
+                UiText(vertices, &count, SDL_arraysize(vertices), x + (i ? 15 : 9),
+                       PC_FF_MENU_Y + 9, 2, labels[i], fg);
+            }
+        } else {
+            const int widths[] = {3, 5, 7, 7, 7, 5, 3};
+            for (int i = 0; i < 7; ++i)
+                UiQuad(vertices, &count, SDL_arraysize(vertices), 946 + (7 - widths[i]) / 2,
+                       12 + i, widths[i], 1, tint, 0);
+            if (mode > 1) UiText(vertices, &count, SDL_arraysize(vertices), 931, 12, 1,
+                                mode == 2 ? "2X" : "3X", tint);
+        }
+    }
+    if (!SDL_RenderGeometry(s_renderer, s_uiFont, vertices, count, NULL, 0))
+        PC_BattleSpeedComposed();
+}
+#endif
+
 static void ovlFillRect(int w, int h, int x, int y, int rw, int rh, int r, int g, int b, int a) {
+#ifdef VH_VITA_RC1
+    if (s_buildingMenu) {
+        UiQuad(s_menuVertices, &s_menuVertexCount, UI_MENU_VERTS, x, y, rw, rh, (SDL_Color){r,g,b,a}, 0);
+        return;
+    }
+#endif
     int dx, dy;
     for (dy = 0; dy < rh; dy++)
         for (dx = 0; dx < rw; dx++)
@@ -404,6 +506,12 @@ static void ovlFillRect(int w, int h, int x, int y, int rw, int rh, int r, int g
 
 /* Opaque colored text (no per-cell background -- the panel supplies contrast). 6*scale px per cell. */
 static void ovlText(int w, int h, int sx, int sy, int scale, const char *text, int r, int g, int b) {
+#ifdef VH_VITA_RC1
+    if (s_buildingMenu) {
+        UiText(s_menuVertices, &s_menuVertexCount, UI_MENU_VERTS, sx, sy, scale, text, (SDL_Color){r,g,b,255});
+        return;
+    }
+#endif
     int ci = 0;
     const char *p;
     for (p = text; *p; p++, ci++) {
@@ -813,6 +921,100 @@ static void drawDetail(int w, int h) {
 
 #ifdef VH_VITA_RELEASE
 /* One line of monospace help. The caller supplies room for the final NUL. */
+#ifdef VH_VITA_RC2
+static unsigned CreditSkipButtons(void) {
+    SceCtrlData pad = {0};
+    if (sceCtrlPeekBufferPositive(0, &pad, 1) < 1) return 0;
+    return pad.buttons & (SCE_CTRL_START | SCE_CTRL_CROSS | SCE_CTRL_CIRCLE);
+}
+
+void PC_ReleasePortCredit(void) {
+    static int shown;
+    if (shown) return;
+    shown = 1;
+    if (!s_renderer || !PC_VitaGpuPrepareDisplay()) return;
+    SDL_Surface *image = SDL_LoadBMP("app0:/port-credit.bmp");
+    if (!image) return;
+    SDL_Rect dst = {(960 - image->w) / 2, (544 - image->h) / 2, image->w, image->h};
+    SDL_Texture *card = SDL_CreateTextureFromSurface(s_renderer, image);
+    SDL_FreeSurface(image);
+    if (!card) return;
+
+    SDL_AudioSpec spec;
+    Uint8 *pcm = NULL;
+    Uint32 bytes = 0;
+    ALuint source = 0, buffer = 0;
+    double duration = 2.0;
+    const char *mute = getenv("VH_SEQ_MUTE");
+    extern float PC_PortCreditGain(void);
+    PC_SpuMenuPause(1);
+    if (!g_pcAudioBypass && !(mute && !strcmp(mute, "1")) && alcGetCurrentContext() &&
+        SDL_LoadWAV("app0:/card.wav", &spec, &pcm, &bytes) &&
+        spec.format == AUDIO_S16LSB && (spec.channels == 1 || spec.channels == 2) &&
+        spec.freq > 0 && bytes && bytes < 4000000) {
+        alGetError();
+        alGenBuffers(1, &buffer);
+        alGenSources(1, &source);
+        if (buffer && source) {
+            alBufferData(buffer, spec.channels == 1 ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16,
+                         pcm, bytes, spec.freq);
+            alSourcei(source, AL_BUFFER, buffer);
+            alSourcef(source, AL_GAIN, SDL_clamp(PC_PortCreditGain(), 0.0f, 1.0f));
+            alSourcePlay(source);
+            if (alGetError() == AL_NO_ERROR)
+                duration = (double)bytes / (spec.freq * spec.channels * 2);
+            else {
+                alDeleteSources(1, &source);
+                source = 0;
+            }
+        } else if (source) {
+            alDeleteSources(1, &source);
+            source = 0;
+        }
+    }
+    if (pcm) SDL_FreeWAV(pcm);
+
+    Uint64 hz = SDL_GetPerformanceFrequency(), start = SDL_GetPerformanceCounter(), next = start;
+    int skipArmed = !CreditSkipButtons(), started = 0;
+    for (;;) {
+        unsigned buttons = CreditSkipButtons();
+        if (!buttons) skipArmed = 1;
+        else if (skipArmed) break;
+        double wall = (SDL_GetPerformanceCounter() - start) / (double)hz;
+        double time = wall;
+        if (source) {
+            ALfloat offset = 0;
+            ALint state = 0;
+            alGetSourcei(source, AL_SOURCE_STATE, &state);
+            alGetSourcef(source, AL_SEC_OFFSET, &offset);
+            if (offset > 0) started = 1;
+            if ((state == AL_STOPPED && started) || wall > duration + 0.75) break;
+            if (wall > 0.35 && !started && state != AL_PLAYING) {
+                alDeleteSources(1, &source);
+                source = 0;
+                duration = 2.0;
+            } else time = offset;
+        }
+        if (time >= duration) break;
+        Uint8 light = PC_CreditLight(time, duration);
+        SDL_SetRenderDrawColor(s_renderer, 0, 0, 0, 255);
+        SDL_RenderClear(s_renderer);
+        SDL_SetTextureColorMod(card, light, light, light);
+        if (SDL_RenderCopy(s_renderer, card, NULL, &dst)) break;
+        SDL_RenderPresent(s_renderer);
+        next += hz / 60;
+        Uint64 now = SDL_GetPerformanceCounter();
+        if (now < next) SDL_Delay(1000 * (next - now) / hz);
+        else if (now - next > hz / 60) next = now;
+    }
+    if (source) { alSourceStop(source); alDeleteSources(1, &source); }
+    if (buffer) alDeleteBuffers(1, &buffer);
+    SDL_DestroyTexture(card);
+    PC_SpuMenuPause(0);
+    PC_ReleaseSuppressCreditSkip();
+}
+#endif
+
 static const char *releaseWrapLine(const char *text, char *line, size_t cap) {
     size_t end = strlen(text);
     if (end >= cap) {
@@ -864,6 +1066,52 @@ static void drawReleaseSettings(int w, int h) {
     ovlText(w, h, left, y + 428, 1, "D-PAD MOVE/EDIT    CIRCLE CONFIRM    CROSS BACK    * RESTART", 163, 181, 201);
 }
 
+#ifdef VH_VITA_RC1
+static SDL_Texture *s_menuBackground[2];
+static unsigned s_menuBackgroundIndex, s_cachedMenuRevision;
+static int s_menuCaptured, s_menuHasBackground;
+
+void PC_ReleaseMenuEnd(void) {
+    s_menuCaptured = s_menuHasBackground = 0;
+    s_cachedMenuRevision = 0;
+}
+
+static void CaptureMenuBackground(void) {
+    SceDisplayFrameBuf display = {.size = sizeof(display)};
+    s_menuCaptured = 1;
+    if (sceDisplayGetFrameBuf(&display, SCE_DISPLAY_SETBUF_IMMEDIATE) < 0 ||
+        !display.base || display.width != 960 || display.height != 544 ||
+        display.pitch < display.width || display.pixelformat != SCE_DISPLAY_PIXELFORMAT_A8B8G8R8) return;
+    s_menuBackgroundIndex ^= 1;
+    SDL_Texture **texture = &s_menuBackground[s_menuBackgroundIndex];
+    if (!*texture) *texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ABGR8888,
+                                                SDL_TEXTUREACCESS_STREAMING, 960, 544);
+    if (*texture && !SDL_UpdateTexture(*texture, NULL, display.base, display.pitch * 4))
+        s_menuHasBackground = 1;
+}
+
+int PC_ReleaseDrawMenu(void) {
+    if (!s_renderer || !UiFontReady() || !PC_VitaGpuPrepareDisplay()) return 0;
+    if (!s_menuCaptured) CaptureMenuBackground();
+    unsigned revision = PC_ReleaseMenuRevision();
+    if (revision != s_cachedMenuRevision) {
+        s_menuVertexCount = 0;
+        s_buildingMenu = 1;
+        PC_GpuDrawOverlay(960, 544);
+        s_buildingMenu = 0;
+        s_cachedMenuRevision = revision;
+    }
+    if (s_menuHasBackground) {
+        if (SDL_RenderCopy(s_renderer, s_menuBackground[s_menuBackgroundIndex], NULL, NULL)) return 0;
+    } else {
+        SDL_SetRenderDrawColor(s_renderer, 12, 20, 32, 255);
+        if (SDL_RenderClear(s_renderer)) return 0;
+    }
+    if (SDL_RenderGeometry(s_renderer, s_uiFont, s_menuVertices, s_menuVertexCount, NULL, 0)) return 0;
+    SDL_RenderPresent(s_renderer);
+    return 1;
+}
+#else
 void PC_ReleaseDrawMenu(void) {
     static SDL_Texture *menu;
     enum { W = 960, H = 544 };
@@ -883,6 +1131,7 @@ void PC_ReleaseDrawMenu(void) {
     SDL_RenderPresent(s_renderer);
 }
 #endif
+#endif
 
 void PC_GpuDrawOverlay(int w, int h) {
     switch (PC_OverlayScreen()) {
@@ -897,6 +1146,9 @@ void PC_GpuDrawOverlay(int w, int h) {
 }
 
 int PC_GpuInit(int width, int height, const char *title) {
+#ifdef VH_VITA_RC1
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+#endif
 #if defined(_WIN32) || defined(__vita__)
     /* The Windows build defines SDL_MAIN_HANDLED (the entry point is the game's own main(), not
      * SDL_main), so SDL's startup hook never runs -- tell SDL main is handled before the first init,
@@ -1236,6 +1488,9 @@ void PC_GpuPresent(unsigned short *vram, int vramW, int vramH,
     double pt0 = 0, pt1 = 0, pt2 = 0, pt3 = 0;
     PcProfileTime profileStart;
     (void)vramH;
+#ifdef VH_VITA_RC1
+    if (PC_BattleSpeedSkipPresent()) return;
+#endif
 
 #if defined(__APPLE__) || defined(__vita__)
     if (!s_window || !s_renderer) return; /* headless: no-op */
@@ -1477,6 +1732,9 @@ void PC_GpuPresent(unsigned short *vram, int vramW, int vramH,
 #endif
 #ifdef VH_VITA_RELEASE
     DrawReleaseFPS(s_renderer);
+#endif
+#ifdef VH_VITA_RC1
+    if (!s_movieOverlay && !s_movieOverlayRGB) PC_DrawBattleSpeedBadge();
 #endif
     SDL_RenderPresent(s_renderer);
 #ifdef VH_SPU_ASYNC

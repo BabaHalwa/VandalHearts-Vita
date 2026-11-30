@@ -148,6 +148,28 @@ PcVitaLogStats PC_VitaLogStats(void) {
 }
 
 void PC_VitaLog(const char *format, ...) {
+#ifdef VH_VITA_RC2
+    /* Diagnostic summaries are infrequent. Commit each independently of
+     * the frame batch and the background writer so suspend/exit cannot
+     * leave a log containing only synchronous startup records. */
+    if (!strncmp(format, "[fps-", 5)) {
+        char line[1024];
+        va_list args;
+        va_start(args, format);
+        int length = vsnprintf(line, sizeof(line), format, args);
+        va_end(args);
+        if (length <= 0) return;
+        size_t size = length < (int)sizeof(line) ? (size_t)length : sizeof(line) - 1;
+        line[size - 1] = '\n';
+        SceUID fd = sceIoOpen(PC_VITA_LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+        if (fd >= 0) {
+            WriteAll(fd, line, size);
+            sceIoClose(fd);
+        } else fwrite(line, 1, size, stderr);
+        stats.records++;
+        return;
+    }
+#endif
     static char record[8192];
     static size_t used;
     uint64_t start = PC_PROFILE_START();
@@ -174,12 +196,24 @@ void PC_VitaLog(const char *format, ...) {
         !strstr(record, " failed") && !strstr(record, " error") &&
         !strstr(record, "fallback=MDEC") &&
         strncmp(record, "[fmv] decoder=AVPlayer", 22) &&
+#ifdef VH_VITA_60FPS
+        strncmp(record, "[fps-", 5) &&
+#endif
         strncmp(record, "[FPS]", 5)) {
         used = 0;
         return;
     }
 #endif
     stats.records++;
+#if defined(VH_VITA_RC1) && !defined(VH_VITA_RC2)
+    /* Periodic diagnostics must reach the async writer even when profiling
+     * is off or the game is paused outside the normal frame batch. */
+    if (!strncmp(record, "[fps-", 5)) {
+        WriteRecords(record, used);
+        used = 0;
+        return;
+    }
+#endif
     if (batchActive) {
         if (used > sizeof(batch) - batchUsed) {
             WriteRecords(batch, batchUsed);

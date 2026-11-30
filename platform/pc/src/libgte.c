@@ -9,6 +9,9 @@
 
 #include "PsyQ/libgte.h"
 #include "pc_profile.h"
+#ifdef VH_VITA_60FPS
+#include "pc_vita_fps.h"
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -395,6 +398,27 @@ void PC_GteDebugState(int *ofx, int *ofy, int *h, int *rt00, int *rt02, int *rt2
 /* Diagnostic accessors for pc_diag.c: the last AVSZ4 result (terrain OTZ) and the ZSF4 scale. */
 int PC_GteLastOtz(void) { return g.otz; }
 int PC_GteZsf4(void) { return g.zsf4; }
+
+#ifdef VH_VITA_60FPS
+void PC_FpsReadCamera(PcFpsCamera *camera) {
+    for (int i = 0; i < 3; ++i) {
+        camera->translation[i] = g.tr[i];
+        for (int j = 0; j < 3; ++j)
+            camera->rotation[i][j] = g.rt.m[i][j] * (1.0f / 4096.0f);
+    }
+    camera->offsetX = g.ofx * (1.0f / 65536.0f);
+    camera->offsetY = g.ofy * (1.0f / 65536.0f);
+    camera->focal = g.h;
+}
+
+void PC_FpsReadTerrainDepths(unsigned short depth[4]) {
+    /* Terrain emits the fourth projected vertex in slot 2. */
+    depth[0] = g.sz0;
+    depth[1] = g.sz1;
+    depth[2] = g.sz3;
+    depth[3] = g.sz2;
+}
+#endif
 
 void SetRotMatrix(MATRIX *m) { g.rt = *m; }
 void SetTransMatrix(MATRIX *m) { g.tr[0] = m->t[0]; g.tr[1] = m->t[1]; g.tr[2] = m->t[2]; }

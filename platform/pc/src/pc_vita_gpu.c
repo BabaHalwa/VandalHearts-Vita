@@ -9,6 +9,12 @@
 #include "pc_vitagl.h"
 #endif
 #include <psp2/gxm.h>
+#ifdef VH_VITA_60FPS
+#include <psp2/display.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/power.h>
+#endif
 #include <psp2/kernel/modulemgr.h>
 #ifdef VH_VITA_HIRES_FAST
 #include <psp2/kernel/sysmem.h>
@@ -32,6 +38,9 @@
 #include "pc_profile.h"
 #include "pc_spu_async.h"
 #include "pc_atlas_index.h"
+#ifdef VH_VITA_60FPS
+#include "pc_etc_internal.h"
+#endif
 #ifdef VH_VITA_WIDESCREEN
 #include "pc_vita_wide.h"
 #include "pc_vita_wide_geometry.h"
@@ -69,6 +78,9 @@ typedef struct {
     RECT pixels, palette;
     int page, clut, rgb, valid, hasSTP, blend;
     uint32_t window;
+#ifdef VH_VITA_60FPS
+    unsigned born;
+#endif
 } AtlasEntry;
 
 static SceGxmContext *s_context;
@@ -82,6 +94,54 @@ static DrawSurface s_surfaces[2] = {
     { .rect = { 0, 16, WIDTH, HEIGHT } }, { .rect = { 0, 272, WIDTH, HEIGHT } }
 };
 static DrawSurface *s_draw;
+#ifdef VH_VITA_60FPS
+int g_pcTargetFps = 30;
+int g_pcFpsDiag;
+
+typedef struct {
+    PcFpsCamera camera;
+    unsigned scope, generation, atlasVersion, category;
+    int wide;
+} FpsDraw;
+
+enum { FPS_ATLAS_HISTORY = 128, FPS_ATLAS_WRITES = 64, FPS_ATLAS_PIXELS = 16384 };
+static struct {
+    AtlasEntry entry;
+    unsigned retired;
+} s_fpsAtlas[FPS_ATLAS_HISTORY];
+static struct {
+    RECT rect;
+    int all;
+} s_fpsWrites[FPS_ATLAS_WRITES];
+static unsigned s_fpsAtlasHead, s_fpsAtlasCount, s_fpsAtlasVersion;
+
+static struct {
+    FpsDraw page[2];
+    PcFpsCamera camera;
+    ColorSurface target, snapshot;
+    const RVert *originalVerts;
+    const char *blocked;
+    unsigned scope, category, generation, pageDraw[2], seen[2], signature[2], lastSignature;
+    unsigned replayVersion, uploadPixels, atlasReused, atlasRefill, features[12];
+    int signatureValid;
+    int armed, capture, drawPage, nextY, shownPage, shownWide, active;
+    int width, height, scale, wing, painted, disabled, timedOut, clipCenter;
+    int cooldown, adaptive, suspended, slow, recovery, diag;
+    double workDeadline, workCost, presentCost, lastOriginalMs, phase;
+    double clockTicksMs;
+    Uint64 clockOrigin, frequency, frameStart, nativeUs, prepUs, stageUs, submitUs, queueUs, idleUs, syncUs;
+    unsigned limiterMs;
+    unsigned workerMiss, phaseMiss, workMiss, submitMiss, adaptiveSkip, nativeFrames, queueCount;
+    unsigned lastQueueVcount, queueGap[4], gapBins[4];
+    Uint64 reportStart, lastPresent, gapSum, gapMax, workMax;
+    unsigned gapCount, originals, generated, presented, duplicates, ticks, eligible;
+    unsigned ineligible, unpaired, cameraReject, deadlineReject, overruns, rejects[VITA_GPU_REASON_COUNT];
+} s_fps = {.shownPage = -1, .drawPage = -1};
+static unsigned s_fpsFlipVblank, s_fpsFlipGaps[4];
+
+static void StartFps(void);
+static void FpsKick(int newer);
+#endif
 #ifdef VH_VITA_WIDESCREEN
 int g_vitaWideSetting;
 static struct {
@@ -309,6 +369,41 @@ void PC_VitaGpuBenchCaptureSdlLog(int active) {
  * the SDK surface created by our SDL_CreateTexture call, using public GXM
  * function signatures. The SDK provides the mapped address and true pitch. */
 #ifndef VH_VITAGL
+#ifdef VH_VITA_60FPS
+int __real_sceDisplaySetFrameBuf(const SceDisplayFrameBuf *, SceDisplaySetBufSync);
+int __wrap_sceDisplaySetFrameBuf(const SceDisplayFrameBuf *frame, SceDisplaySetBufSync sync) {
+    int result = __real_sceDisplaySetFrameBuf(frame, sync);
+    /* SDL's display callback runs separately from the game thread. */
+    if (!result && frame && __atomic_load_n(&g_pcFpsDiag, __ATOMIC_RELAXED)) {
+        unsigned vblank = 1 + sceDisplayGetVcount() + (sync == SCE_DISPLAY_SETBUF_NEXTFRAME);
+        unsigned previous = __atomic_exchange_n(&s_fpsFlipVblank, vblank, __ATOMIC_RELAXED);
+        if (previous) {
+            unsigned gap = vblank - previous;
+            __atomic_fetch_add(&s_fpsFlipGaps[gap < 3 ? gap : 3], 1, __ATOMIC_RELAXED);
+        }
+    }
+    return result;
+}
+
+int __real_sceGxmDisplayQueueAddEntry(SceGxmSyncObject *, SceGxmSyncObject *, const void *);
+int __wrap_sceGxmDisplayQueueAddEntry(SceGxmSyncObject *old, SceGxmSyncObject *next, const void *data) {
+    if (!s_fps.diag) return __real_sceGxmDisplayQueueAddEntry(old, next, data);
+    Uint64 start = sceKernelGetProcessTimeWide();
+    int rc = __real_sceGxmDisplayQueueAddEntry(old, next, data);
+    s_fps.queueUs += sceKernelGetProcessTimeWide() - start;
+    if (!rc) {
+        unsigned vcount = sceDisplayGetVcount();
+        if (s_fps.lastQueueVcount) {
+            unsigned gap = vcount - s_fps.lastQueueVcount;
+            s_fps.queueGap[gap < 3 ? gap : 3]++;
+        }
+        s_fps.lastQueueVcount = vcount;
+        s_fps.queueCount++;
+    }
+    return rc;
+}
+#endif
+
 int __real_sceGxmCreateContext(const SceGxmContextParams *, SceGxmContext **);
 int __wrap_sceGxmCreateContext(const SceGxmContextParams *params, SceGxmContext **context) {
     int rc = __real_sceGxmCreateContext(params, context);
@@ -707,7 +802,13 @@ static void FinishGpu(void) {
 #else
     BenchCheck("SDL_RenderFlush(wait)", SDL_RenderFlush(s_renderer));
     PcProfileTime finish = PC_PROFILE_START();
+#ifdef VH_VITA_60FPS
+    Uint64 fpsStart = s_fps.diag ? sceKernelGetProcessTimeWide() : 0;
+#endif
     sceGxmFinish(s_context);
+#ifdef VH_VITA_60FPS
+    if (fpsStart) s_fps.syncUs += sceKernelGetProcessTimeWide() - fpsStart;
+#endif
     PC_PROFILE_END(PCP_GXM_FINISH, finish);
 #endif
     s_gpuIdle = 1;
@@ -715,16 +816,54 @@ static void FinishGpu(void) {
     s_stats.waits++; tick.waits++;
 }
 
+#ifdef VH_VITA_60FPS
+static void FpsRetireTexture(const AtlasEntry *entry) {
+    if (g_pcTargetFps != 60) return;
+    unsigned i = s_fpsAtlasHead++ % FPS_ATLAS_HISTORY;
+    s_fpsAtlas[i].entry = *entry;
+    s_fpsAtlas[i].retired = s_fpsAtlasVersion;
+    if (s_fpsAtlasCount < FPS_ATLAS_HISTORY) s_fpsAtlasCount++;
+}
+
+static int FpsDrawPageSource(const RECT *words, const RECT *palette) {
+    for (unsigned i = 0; i < 2; ++i)
+        if (Overlaps(&s_surfaces[i].rect, words) ||
+            (palette->w && Overlaps(&s_surfaces[i].rect, palette))) return 1;
+    return 0;
+}
+
+static int FpsTextureChanged(const RECT *words, const RECT *palette) {
+    unsigned count = s_fpsAtlasVersion - s_fps.replayVersion;
+    if (count > FPS_ATLAS_WRITES) return 1;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned index = (s_fpsAtlasVersion - i) % FPS_ATLAS_WRITES;
+        if (s_fpsWrites[index].all || Overlaps(&s_fpsWrites[index].rect, words) ||
+            (palette->w && Overlaps(&s_fpsWrites[index].rect, palette))) return 1;
+    }
+    return 0;
+}
+#endif
+
 static void InvalidateAtlas(const RECT *rect) {
     if (rect && s_atlasReadPages != 3) {
         for (unsigned page = 0; page < 2; page++)
             if (!(s_atlasReadPages & (1u << page)) &&
                 !memcmp(rect, &s_surfaces[page].rect, sizeof(*rect))) return;
     }
+#ifdef VH_VITA_60FPS
+    if (g_pcTargetFps == 60) {
+        unsigned i = ++s_fpsAtlasVersion % FPS_ATLAS_WRITES;
+        s_fpsWrites[i].all = !rect;
+        if (rect) s_fpsWrites[i].rect = *rect;
+    }
+#endif
     for (unsigned i = 1; i <= s_atlasIndex.used; i++) {
         AtlasEntry *entry = &s_entries[i];
         if (!entry->valid || (rect && !Overlaps(rect, &entry->pixels) && !Overlaps(rect, &entry->palette)))
             continue;
+#ifdef VH_VITA_60FPS
+        FpsRetireTexture(entry);
+#endif
         PC_AtlasRemove(&s_atlasIndex, i);
         entry->valid = 0;
         tick.invalidations++;
@@ -735,6 +874,9 @@ static void InvalidateAtlas(const RECT *rect) {
 static void ClearAtlasMetadata(void) {
     PC_AtlasClearIndex(&s_atlasIndex);
     s_atlasReadPages = 0;
+#ifdef VH_VITA_60FPS
+    s_fpsAtlasCount = 0;
+#endif
 }
 
 static void RetireAtlasShelf(void) {
@@ -887,6 +1029,9 @@ void PC_VitaGpuAccess(const RECT *rect, int write) {
         if (rect && !Overlaps(rect, &s->rect)) continue;
 #ifdef VH_VITA_WIDESCREEN
         if (write) {
+#ifdef VH_VITA_60FPS
+            s_fps.page[i].generation = s_fps.pageDraw[i] = 0;
+#endif
             s_wide.valid[i] = 0;
             s_wide.pageReason[i] = "native display page changed";
         }
@@ -1021,6 +1166,17 @@ void PC_VitaGpuDensePatchCenter(const RECT *clip) {
 #endif
 
 void PC_VitaGpuInit(SDL_Renderer *renderer) {
+#ifdef VH_VITA_60FPS
+    const char *fps = getenv("VH_TARGET_FPS");
+    g_pcTargetFps = fps && !strcmp(fps, "60") ? 60 : 30;
+    const char *mode = getenv("VH_FPS_MODE"), *diagnostics = getenv("VH_FPS_DIAG");
+    s_fps.adaptive = mode && (!strcmp(mode, "adaptive") || !strcmp(mode, "performance"));
+    s_fps.diag = diagnostics && !strcmp(diagnostics, "1");
+    __atomic_store_n(&g_pcFpsDiag, s_fps.diag, __ATOMIC_RELAXED);
+    s_fps.frequency = SDL_GetPerformanceFrequency();
+    if (s_fps.diag)
+        PC_LOG("[fps-config] preset=%s fps=%d adaptive=%d\n", mode ? mode : "manual", g_pcTargetFps, s_fps.adaptive);
+#endif
     const char *entryLimit = getenv("VH_ATLAS_ENTRY_LIMIT");
     if (entryLimit) {
         long value = strtol(entryLimit, NULL, 10);
@@ -1135,6 +1291,9 @@ void PC_VitaGpuInit(SDL_Renderer *renderer) {
 #ifdef VH_VITA_WIDESCREEN
     StartWide();
 #endif
+#ifdef VH_VITA_60FPS
+    StartFps();
+#endif
 }
 
 static SDL_Texture *MakeTexture(int access, int w, int h, SDL_BlendMode blend, const SceGxmTexture **sampler) {
@@ -1248,6 +1407,11 @@ static AtlasEntry *FindTexture(const SDL_Rect *uv, const RenderCtx *ctx,
         if (!exact && (!allowSuperset || best ||
             !PC_AtlasContains(entry->uv.x, entry->uv.y, entry->uv.w, entry->uv.h,
                              uv->x, uv->y, uv->w, uv->h))) continue;
+#ifdef VH_VITA_60FPS
+        if (s_fps.active &&
+            (entry->born > s_fps.replayVersion ||
+             FpsDrawPageSource(&entry->pixels, &entry->palette))) continue;
+#endif
         if (Overlaps(&s_draw->rect, &entry->pixels) || Overlaps(&s_draw->rect, &entry->palette)) {
             if (!exact) continue;
             PC_PROFILE_END(PCP_GXM_ATLAS_LOOKUP, lookup);
@@ -1258,6 +1422,25 @@ static AtlasEntry *FindTexture(const SDL_Rect *uv, const RenderCtx *ctx,
         if (exact) break;
     }
     PC_PROFILE_END(PCP_GXM_ATLAS_LOOKUP, lookup);
+#ifdef VH_VITA_60FPS
+    if (s_fps.active) {
+        if (best) return &s_entries[best];
+        /* Metadata removal leaves the old texels intact until shelf reset. */
+        for (unsigned i = 0; i < s_fpsAtlasCount; ++i) {
+            unsigned j = (s_fpsAtlasHead - 1 - i) % FPS_ATLAS_HISTORY;
+            AtlasEntry *entry = &s_fpsAtlas[j].entry;
+            if (entry->born > s_fps.replayVersion || s_fpsAtlas[j].retired <= s_fps.replayVersion ||
+                entry->page != page || entry->clut != clut || entry->rgb != rgb ||
+                entry->window != window || entry->blend != blend) continue;
+            if (!SDL_RectEquals(uv, &entry->uv) &&
+                (!allowSuperset || !PC_AtlasContains(entry->uv.x, entry->uv.y, entry->uv.w, entry->uv.h,
+                                                    uv->x, uv->y, uv->w, uv->h))) continue;
+            if (FpsDrawPageSource(&entry->pixels, &entry->palette)) continue;
+            s_fps.atlasReused++;
+            return entry;
+        }
+    }
+#endif
     if (best) {
         s_atlasIndex.link[best].recent = 1;
         tick.atlasHits++;
@@ -1276,8 +1459,20 @@ static AtlasEntry *FindTexture(const SDL_Rect *uv, const RenderCtx *ctx,
         return NULL;
     }
     *failure = VITA_GPU_ATLAS;
+#ifdef VH_VITA_60FPS
+    /* Recover an unchanged source into unused shelf space. Keep normal
+     * atlas headroom, and never resolve either authoritative draw page. */
+    if (s_fps.active && (FpsDrawPageSource(&words, &palette) || FpsTextureChanged(&words, &palette) ||
+        s_fps.uploadPixels + uv->w * uv->h > FPS_ATLAS_PIXELS ||
+        s_atlasNeedsReset || s_atlasIndex.live + 16 >= s_atlasIndex.limit || PC_FpsOutOfTime()))
+        return NULL;
+#endif
 #ifdef VH_VITA_WIDESCREEN
-    if (s_wide.staging && tick.atlasBytes - s_wide.uploadsAtStart +
+    if (s_wide.staging
+#ifdef VH_VITA_60FPS
+        && !s_fps.active
+#endif
+        && tick.atlasBytes - s_wide.uploadsAtStart +
         4u * uv->w * uv->h > 256u * 1024u) {
         s_wide.atlasBudget++;
         s_wide.atlasReason = "wing atlas upload budget exhausted";
@@ -1286,6 +1481,9 @@ static AtlasEntry *FindTexture(const SDL_Rect *uv, const RenderCtx *ctx,
 #endif
     unsigned atlasX = s_atlasX, atlasY = s_atlasY, shelfH = s_shelfH;
     if (!PC_AtlasPlace(ATLAS_SIZE - 4, uv->w, uv->h, &atlasX, &atlasY, &shelfH)) {
+#ifdef VH_VITA_60FPS
+        if (s_fps.active) return NULL;
+#endif
 #ifdef VH_VITA_WIDESCREEN
         if (s_wide.staging) {
             s_wide.atlasShelf++;
@@ -1296,8 +1494,16 @@ static AtlasEntry *FindTexture(const SDL_Rect *uv, const RenderCtx *ctx,
         return NULL;
     }
 
-    PC_VitaGpuAccess(&words, 0);
-    if (palette.w) PC_VitaGpuAccess(&palette, 0);
+#ifdef VH_VITA_60FPS
+    if (s_fps.active) {
+        if (atlasY + uv->h > ATLAS_SIZE - 64) return NULL;
+        s_fps.uploadPixels += uv->w * uv->h;
+    } else
+#endif
+    {
+        PC_VitaGpuAccess(&words, 0);
+        if (palette.w) PC_VitaGpuAccess(&palette, 0);
+    }
     AtlasEntry staged = { .uv = *uv, .location = {atlasX, atlasY, uv->w, uv->h},
                            .pixels = words, .palette = palette, .page = page, .clut = clut,
                            .rgb = rgb, .window = window, .blend = blend, .valid = 1 };
@@ -1337,6 +1543,10 @@ static AtlasEntry *FindTexture(const SDL_Rect *uv, const RenderCtx *ctx,
     tick.atlasUploads++; tick.atlasBytes += bytes;
     int evicted;
     unsigned slot = PC_AtlasInsert(&s_atlasIndex, bucket, &evicted);
+#ifdef VH_VITA_60FPS
+    staged.born = s_fps.active ? s_fps.replayVersion : s_fpsAtlasVersion;
+    if (s_fps.active) s_fps.atlasRefill++;
+#endif
     s_entries[slot] = staged;
     s_cache.evictions += evicted;
     s_cache.peak = SDL_max(s_cache.peak, s_atlasIndex.live);
@@ -1597,11 +1807,21 @@ static VitaGpuResult QueueAffineUv(const RenderCtx *ctx, const RVert v[4],
     if (!s_affineEnabled) return VITA_GPU_WRAP; /* use the exact span/CPU fallback */
 
     const RVert tri[2][3] = {{v[0], v[1], v[2]}, {v[1], v[2], v[3]}};
+    const RVert (*uvTri)[3] = tri;
+#ifdef VH_VITA_60FPS
+    RVert original[2][3];
+    if (s_fps.originalVerts) {
+        const RVert *source = s_fps.originalVerts;
+        original[0][0] = source[0]; original[0][1] = source[1]; original[0][2] = source[2];
+        original[1][0] = source[1]; original[1][1] = source[2]; original[1][2] = source[3];
+        uvTri = original;
+    }
+#endif
     long long uv[2][3][2];
     int valid[2];
     int u0 = 255, u1 = 0, v0 = 255, v1 = 0;
     for (int t = 0; t < 2; ++t) {
-        valid[t] = PC_RasterTriangleUv(tri[t], uv[t]);
+        valid[t] = PC_RasterTriangleUv(uvTri[t], uv[t]);
         if (!valid[t]) continue;
         for (int j = 0; j < 3; ++j) {
             uv[t][j][0] -= panoramaShift;
@@ -1652,7 +1872,11 @@ VitaGpuResult PC_VitaGpuQuad(const RenderCtx *ctx, const RVert v[4],
     if (textured) {
         VitaGpuResult failure;
 #ifndef VH_VITAGL
-        if ((IrregularQuad(v) || NeedsExactUV(v)) &&
+        const RVert *shape = v;
+#ifdef VH_VITA_60FPS
+        if (s_fps.originalVerts) shape = s_fps.originalVerts;
+#endif
+        if ((IrregularQuad(shape) || NeedsExactUV(shape)) &&
             (v[0].u != v[1].u || v[0].u != v[2].u || v[0].u != v[3].u ||
              v[0].v != v[1].v || v[0].v != v[2].v || v[0].v != v[3].v)) {
             failure = QueueAffineUv(ctx, v, page, clut, r, g, b, semi, abr, 0);
@@ -1686,7 +1910,11 @@ VitaGpuResult PC_VitaGpuQuad(const RenderCtx *ctx, const RVert v[4],
 #ifdef VH_MULTICORE_V2
     /* GXM positions for this path include a half-native-pixel bias.
      * Require the white-atlas quad to cover all 2x sample centers. */
-    if (s_hiresOpaque && !textured && !IrregularQuad(v) &&
+    if ((s_hiresOpaque
+#ifdef VH_VITA_60FPS
+         || !s_hiresEnabled
+#endif
+        ) && !textured && !IrregularQuad(v) &&
         v[0].x + ctx->ofsX < s_draw->rect.x &&
         v[0].y + ctx->ofsY < s_draw->rect.y &&
         v[3].x + ctx->ofsX >= s_draw->rect.x + WIDTH &&
@@ -1720,9 +1948,10 @@ VitaGpuResult PC_VitaGpuBlendQuad(const RenderCtx *ctx, const RVert v[4],
     int w = v[1].x - v[0].x, h = v[2].y - v[0].y;
     int du = v[1].u - v[0].u, dv = v[2].v - v[0].v;
     int irregular = IrregularQuad(v), skewedUV = textured && NeedsExactUV(v);
-    if (textured && (irregular || skewedUV))
+    if (textured && (irregular || skewedUV)) {
         return s_texturedSpans ? QueueTexturedSpans(ctx, v, page, clut, r, g, b, 1, abr)
                                : VITA_GPU_BLEND_SHAPE;
+    }
     if (irregular) {
         if (!s_flatPolygons) return VITA_GPU_BLEND_SHAPE;
         /* The two hardware triangles must not blend the same pixel twice
@@ -1749,8 +1978,9 @@ VitaGpuResult PC_VitaGpuBlendQuad(const RenderCtx *ctx, const RVert v[4],
     VitaGpuResult failure;
     const AtlasEntry *entry = textured ? QuadTexture(ctx, v, page, clut, r, g, b, 1, 0, &failure) : NULL;
     if (textured && !entry) {
-        if (failure == VITA_GPU_WRAP && s_texturedSpans)
+        if (failure == VITA_GPU_WRAP && s_texturedSpans) {
             return QueueTexturedSpans(ctx, v, page, clut, r, g, b, 1, abr);
+        }
         return failure;
     }
     SDL_Color color = {Expand(r >> 3), Expand(g >> 3), Expand(b >> 3), abr + (textured ? 0 : 4)};
@@ -1886,8 +2116,15 @@ static void IssueHiRes(SDL_Texture *nativeSeed, const SceGxmTexture *nativeSampl
 int PC_VitaGpuSubmit(void) {
     int next = s_draw->front ^ 1, result;
     ColorSurface *out = &s_draw->buffers[next];
-    SDL_Texture *seed;
-    const SceGxmTexture *sampler;
+    SDL_Texture *seed = NULL;
+    const SceGxmTexture *sampler = NULL;
+    int omitSeed = 0;
+#ifdef VH_VITA_60FPS
+    /* A proven complete opaque overwrite needs no prior native pixels.
+     * Keep the separate destination so fallback retains the old page. */
+    omitSeed = !s_hiresEnabled && s_hiresCompleteOverwrite && !s_blending &&
+               !TrcBenchActive() && !TrcRecording() && !TrcReplaying();
+#endif
     PcProfileTime timer, blendTimer;
     if (!s_count) return 0;
 #ifdef VH_MULTICORE_V2
@@ -1899,7 +2136,7 @@ int PC_VitaGpuSubmit(void) {
 #ifdef VH_VITA_HIRES_FAST
     RefreshHiRes(s_draw);
 #endif
-    if (!SeedSurface(&seed, &sampler)) return 0;
+    if (!omitSeed && !SeedSurface(&seed, &sampler)) return 0;
 #ifndef VH_VITAGL
     if ((s_blending && !sampler) || ((s_blending || s_affineQuads) && !s_atlasSampler)) {
         BenchCheck("blend sampler capture", -1);
@@ -1931,10 +2168,11 @@ int PC_VitaGpuSubmit(void) {
     if (s_blending || s_affineQuads) {
         s_blendPass.background = s_blending ? sampler : NULL;
         s_blendPass.affine = !s_blending && s_affineQuads;
+        s_blendPass.noSeed = omitSeed;
         s_blendPass.draws = s_blendPass.result = 0;
         s_blendPass.count = s_count;
     }
-    result = BenchCheck("SDL_RenderCopy(seed)", SDL_RenderCopy(s_renderer, seed, NULL, NULL));
+    result = omitSeed ? 0 : BenchCheck("SDL_RenderCopy(seed)", SDL_RenderCopy(s_renderer, seed, NULL, NULL));
     if (!result)
         result = BenchCheck("SDL_RenderGeometry", SDL_RenderGeometry(s_renderer, s_atlas, s_vertices, s_count, NULL, 0));
     PC_PROFILE_END(PCP_GXM_QUEUE, queue);
@@ -1956,7 +2194,7 @@ int PC_VitaGpuSubmit(void) {
     s_hiresDraw.capture = 0;
 #endif
     if (s_blending || s_affineQuads) {
-        if (s_blendPass.draws != 2 || s_blendPass.result) {
+        if (s_blendPass.draws != (omitSeed ? 1u : 2u) || s_blendPass.result) {
             BenchCheck("geometry shader contract (SDL queue draw count)", -1);
             if (s_blendPass.affine) {
                 PC_LOG("[gxm] disabling affine UV shader after draw error\n");
@@ -1968,7 +2206,7 @@ int PC_VitaGpuSubmit(void) {
             result = -1;
         }
         s_blendPass.background = NULL;
-        s_blendPass.affine = 0;
+        s_blendPass.affine = s_blendPass.noSeed = 0;
     }
 #endif
     if (s_benchFailed) return 0;
@@ -2573,6 +2811,32 @@ int PC_VitaGpuSyncMovieUpload(SDL_Renderer *renderer) {
 static SDL_Vertex s_packedWide[MAX_VERTS];
 
 static int PrepareWideVertices(const SDL_Vertex **vertices) {
+#ifdef VH_VITA_60FPS
+    if (s_fps.active) {
+        int count = s_count;
+        SDL_Vertex *out = s_vertices;
+        if (s_fps.clipCenter) {
+            count = 0;
+            out = s_packedWide;
+            for (int i = 0; i < s_count; i += 3) {
+                SDL_Vertex left[4], clipped[5];
+                int n = PC_WideClipEdge(s_vertices + i, 3, left, 0, 1);
+                n = PC_WideClipEdge(left, n, clipped, WIDTH, 0);
+                if (n < 3) continue;
+                if (count + 3 * (n - 2) > MAX_VERTS) return -1;
+                for (int j = 1; j + 1 < n; ++j) {
+                    out[count++] = clipped[0];
+                    out[count++] = clipped[j];
+                    out[count++] = clipped[j + 1];
+                }
+            }
+        }
+        for (int i = 0; i < count; ++i)
+            out[i].position.x = (s_fps.scale * out[i].position.x + s_fps.wing) * ((float)WIDTH / s_fps.width);
+        *vertices = out;
+        return count;
+    }
+#endif
     if (!s_wide.packed) {
         for (int i = 0; i < s_count; i++) {
             float pixel = s_vertices[i].position.x * s_wide.scale + s_wide.wing;
@@ -2594,6 +2858,15 @@ static int PrepareWideVertices(const SDL_Vertex **vertices) {
     return count;
 }
 
+static int FinishWideTarget(void) {
+#ifdef VH_VITA_60FPS
+    /* The fixed shader bindings are consumed by the flush. Keep the
+     * offscreen target bound until the next pass or final presentation. */
+    if (s_gameFastTargets && s_wide.staging) return SDL_RenderFlush(s_renderer);
+#endif
+    return SDL_SetRenderTarget(s_renderer, NULL);
+}
+
 static int RenderWideBatch(ColorSurface *surface, const SDL_Vertex *vertices, int count,
                            int clear, const SceGxmTexture *background) {
     s_wide.gxmError = 0;
@@ -2609,7 +2882,7 @@ static int RenderWideBatch(ColorSurface *surface, const SDL_Vertex *vertices, in
         if (clear) rc = SDL_RenderCopy(s_renderer, s_wide.black, NULL, NULL);
         if (!rc)
             rc = SDL_RenderGeometry(s_renderer, s_atlas, vertices, count, NULL, 0);
-        if (SDL_SetRenderTarget(s_renderer, NULL)) rc = -1;
+        if (FinishWideTarget()) rc = -1;
         s_blendPass.affine = s_blendPass.noSeed = 0;
         s_blendPass.background = NULL;
         if (s_blendPass.draws != (clear ? 2u : 1u) || s_blendPass.result) rc = -1;
@@ -2628,24 +2901,25 @@ static int CopyWidePixels(ColorSurface *target, SDL_Texture *source, const SDL_R
     int rc = SDL_SetRenderTarget(s_renderer, target->texture);
     if (!rc) {
         s_gpuIdle = 0;
-        rc = SDL_RenderCopy(s_renderer, source, rect, rect);
-        if (SDL_SetRenderTarget(s_renderer, NULL)) rc = -1;
+        if (SDL_GetRenderTarget(s_renderer) == source) rc = -1;
+        else rc = SDL_RenderCopy(s_renderer, source, rect, rect);
+        if (FinishWideTarget()) rc = -1;
     }
     s_wide.submitting = 0;
     return !rc && !s_wide.gxmError;
 }
 
-static SDL_Rect WideSnapshotBounds(const SDL_Vertex *vertices, int count) {
+static SDL_Rect WideSnapshotBounds(const SDL_Vertex *vertices, int count, int width, int height) {
     float lx = 320, rx = 0, ty = 240, by = 0;
     for (int i = 0; i < count; i++) {
         SDL_FPoint p = vertices[i].position;
         lx = SDL_min(lx, p.x); rx = SDL_max(rx, p.x);
         ty = SDL_min(ty, p.y); by = SDL_max(by, p.y);
     }
-    int x = SDL_max(0, (int)SDL_floorf(lx * s_wide.width / 320) - 1);
-    int y = SDL_max(0, (int)SDL_floorf(ty * s_wide.height / 240) - 1);
-    int r = SDL_min(s_wide.width, (int)SDL_ceilf(rx * s_wide.width / 320) + 1);
-    int b = SDL_min(s_wide.height, (int)SDL_ceilf(by * s_wide.height / 240) + 1);
+    int x = SDL_max(0, (int)SDL_floorf(lx * width / 320) - 1);
+    int y = SDL_max(0, (int)SDL_floorf(ty * height / 240) - 1);
+    int r = SDL_min(width, (int)SDL_ceilf(rx * width / 320) + 1);
+    int b = SDL_min(height, (int)SDL_ceilf(by * height / 240) + 1);
     return (SDL_Rect){x, y, r - x, b - y};
 }
 
@@ -2655,6 +2929,9 @@ static void ResetWideBatch(void) {
 
 static VitaGpuResult FlushWideBatch(void) {
     if (!s_count) return VITA_GPU_OK;
+#ifdef VH_VITA_60FPS
+    if (s_fps.active && PC_FpsOutOfTime()) return VITA_GPU_STATE;
+#endif
     const SDL_Vertex *vertices;
     int count = PrepareWideVertices(&vertices);
     if (count < 0) return VITA_GPU_CAPACITY;
@@ -2664,26 +2941,39 @@ static VitaGpuResult FlushWideBatch(void) {
     }
     uint64_t start = s_wide.start ? SDL_GetPerformanceCounter() : 0;
     ColorSurface *target = &s_wide.page[s_wide.pageIndex];
+    ColorSurface *snapshot = &s_wide.snapshot;
+    int *painted = &s_wide.painted;
+    int width = s_wide.width, height = s_wide.height;
+#ifdef VH_VITA_60FPS
+    if (s_fps.active) {
+        target = &s_fps.target;
+        snapshot = &s_fps.snapshot;
+        painted = &s_fps.painted;
+        width = s_fps.width;
+        height = s_fps.height;
+    }
+#endif
     const SceGxmTexture *background = NULL;
     if (s_blending) {
-        SDL_Rect rect = WideSnapshotBounds(vertices, count);
+        if (!snapshot->sampler) return VITA_GPU_BLEND_UNAVAILABLE;
+        SDL_Rect rect = WideSnapshotBounds(vertices, count, width, height);
         if (rect.w <= 0 || rect.h <= 0) {
             ResetWideBatch();
             return VITA_GPU_OK;
         }
-        if (!s_wide.painted) {
+        if (!*painted) {
             if (!CopyWidePixels(target, s_wide.black, NULL)) return VITA_GPU_SUBMIT;
-            s_wide.clearBytes += 4u * s_wide.width * s_wide.height;
-            s_wide.painted = 1;
+            s_wide.clearBytes += 4u * width * height;
+            *painted = 1;
         }
-        if (!CopyWidePixels(&s_wide.snapshot, target->texture, &rect)) return VITA_GPU_SUBMIT;
+        if (!CopyWidePixels(snapshot, target->texture, &rect)) return VITA_GPU_SUBMIT;
         s_wide.snapshotBytes += 4u * rect.w * rect.h;
-        background = s_wide.snapshot.sampler;
+        background = snapshot->sampler;
         s_wide.blendScenes++;
     }
-    if (!RenderWideBatch(target, vertices, count, !s_wide.painted, background)) return VITA_GPU_SUBMIT;
-    if (!s_wide.painted) s_wide.clearBytes += 4u * s_wide.width * s_wide.height;
-    s_wide.painted = 1;
+    if (!RenderWideBatch(target, vertices, count, !*painted, background)) return VITA_GPU_SUBMIT;
+    if (!*painted) s_wide.clearBytes += 4u * width * height;
+    *painted = 1;
     s_wide.vertices += count;
     if (start) s_wide.submitTicks += SDL_GetPerformanceCounter() - start;
     ResetWideBatch();
@@ -2712,7 +3002,11 @@ VitaGpuResult PC_VitaWideQueue(const RenderCtx *ctx, const RVert v[4],
     if (!s_blending) {
         result = panorama ? PC_VitaGpuPanorama(ctx, v, r, g, b, page, clut) :
                            PC_VitaGpuQuad(ctx, v, r, g, b, textured, page, clut, semi, abr);
-        if (!s_wide.effects || result < VITA_GPU_ABR0 || result > VITA_GPU_ABR3) return result;
+        int blend = s_wide.effects;
+#ifdef VH_VITA_60FPS
+        if (s_fps.active) blend = s_fps.snapshot.sampler != NULL;
+#endif
+        if (!blend || result < VITA_GPU_ABR0 || result > VITA_GPU_ABR3) return result;
         result = FlushWideBatch();
         if (result != VITA_GPU_OK) return result;
     }
@@ -2834,7 +3128,7 @@ static int CheckWideEffectPixels(void) {
         WideProbeQuad(160 + i * 32,32,16,16,(SDL_Color){255,255,255,1},i+1,2);
     WideProbeQuad(256,32,16,16,(SDL_Color){255,255,255,6},0,0);
     WideProbeQuad(288,32,16,16,(SDL_Color){255,255,255,5},0,0);
-    SDL_Rect patch = WideSnapshotBounds(s_vertices, s_count);
+    SDL_Rect patch = WideSnapshotBounds(s_vertices, s_count, s_wide.width, s_wide.height);
     int ok = CopyWidePixels(&s_wide.snapshot, out->texture, &patch) &&
              RenderWideBatch(out, s_vertices, s_count, 0, s_wide.snapshot.sampler);
     FinishGpu();
@@ -2847,7 +3141,7 @@ static int CheckWideEffectPixels(void) {
     if (ok) {
         s_count = 0;
         WideProbeQuad(32,32,16,16,(SDL_Color){Expand(1),0,0,5},0,0);
-        patch = WideSnapshotBounds(s_vertices, s_count);
+        patch = WideSnapshotBounds(s_vertices, s_count, s_wide.width, s_wide.height);
         ok = CopyWidePixels(&s_wide.snapshot, out->texture, &patch) &&
              RenderWideBatch(out, s_vertices, s_count, 0, s_wide.snapshot.sampler);
         FinishGpu();
@@ -2933,6 +3227,7 @@ static void StartWide(void) {
 fail:
     ReleaseWideTargets();
     if (s_wide.black) SDL_DestroyTexture(s_wide.black);
+    s_wide.black = NULL;
     WideUnavailable(failure, 1);
 }
 
@@ -3052,6 +3347,16 @@ void PC_VitaWideEnd(VitaGpuResult result) {
     PC_PROFILE_END(PCP_GXM_WIDE, s_wide.profileStart);
 }
 
+static int ComposeWide(SDL_Texture *wing, SDL_Texture *center, const SDL_Rect *centerSrc,
+                       const SDL_Rect *leftSrc, const SDL_Rect *rightSrc) {
+    const SDL_Rect left = {0, WIDE_DST_Y, WIDE_DST_WING, WIDE_DST_H};
+    const SDL_Rect middle = {WIDE_DST_WING, WIDE_DST_Y, WIDE_DST_CENTER, WIDE_DST_H};
+    const SDL_Rect right = {WIDE_PANEL_W - WIDE_DST_WING, WIDE_DST_Y, WIDE_DST_WING, WIDE_DST_H};
+    return !SDL_RenderCopy(s_renderer, wing, leftSrc, &left) &&
+           !SDL_RenderCopy(s_renderer, center, centerSrc, &middle) &&
+           !SDL_RenderCopy(s_renderer, wing, rightSrc, &right);
+}
+
 static int PresentWide(const DrawSurface *surface, SDL_Texture *center) {
     unsigned page = surface - s_surfaces;
     if (!s_wide.scope) return 0;
@@ -3070,12 +3375,7 @@ static int PresentWide(const DrawSurface *surface, SDL_Texture *center) {
     SDL_Texture *wing = s_wide.page[page].texture;
     const SDL_Rect leftSrc = {0,0,s_wide.wing,s_wide.height};
     const SDL_Rect rightSrc = {s_wide.wing + (s_wide.packed ? 0 : WIDTH * s_wide.scale),0,s_wide.wing,s_wide.height};
-    const SDL_Rect left = {0, WIDE_DST_Y, WIDE_DST_WING, WIDE_DST_H};
-    const SDL_Rect middle = {WIDE_DST_WING, WIDE_DST_Y, WIDE_DST_CENTER, WIDE_DST_H};
-    const SDL_Rect right = {WIDE_PANEL_W - WIDE_DST_WING, WIDE_DST_Y, WIDE_DST_WING, WIDE_DST_H};
-    if (SDL_RenderCopy(s_renderer, wing, &leftSrc, &left) ||
-        SDL_RenderCopy(s_renderer, center, NULL, &middle) ||
-        SDL_RenderCopy(s_renderer, wing, &rightSrc, &right)) {
+    if (!ComposeWide(wing, center, NULL, &leftSrc, &rightSrc)) {
         WideFailed("wide display copy failed");
         return -1;
     }
@@ -3084,6 +3384,384 @@ static int PresentWide(const DrawSurface *surface, SDL_Texture *center) {
     s_wide.sampledBytes += 8u * s_wide.wing * s_wide.height;
     WideAspect(1, s_wide.pageScene[page] ? s_wide.pageScene[page] : "3D field");
     return 1;
+}
+#endif
+
+#ifdef VH_VITA_60FPS
+static void StartFps(void) {
+    s_fps.frequency = SDL_GetPerformanceFrequency();
+    s_fps.scale = PC_VitaGpuActiveScale();
+    if (g_pcTargetFps != 60 || !s_affineEnabled || TrcRecording() || TrcReplaying()) return;
+    if (s_wide.enabled && s_wide.scale != s_fps.scale) {
+        if (s_fps.diag) PC_LOG("[fps-experiment] midpoint unavailable: center and wing scales differ\n");
+        return;
+    }
+    s_fps.wing = s_wide.enabled ? PC_VitaWideWingPixels(s_fps.scale) : 0;
+    s_fps.width = WIDTH * s_fps.scale + 2 * s_fps.wing;
+    s_fps.height = HEIGHT * s_fps.scale;
+    if (!s_wide.black) {
+        const SceGxmTexture *unused;
+        const uint32_t black = PackABGR(0, 0, 0, 255);
+        s_wide.black = MakeTexture(SDL_TEXTUREACCESS_STREAMING, 1, 1, SDL_BLENDMODE_NONE, &unused);
+        if (!s_wide.black || SDL_UpdateTexture(s_wide.black, NULL, &black, sizeof(black))) return;
+    }
+    if (!MakeDrawTarget(&s_fps.target, s_fps.width, s_fps.height)) {
+        if (s_fps.diag) PC_LOG("[fps-experiment] midpoint target allocation failed\n");
+        return;
+    }
+    if (s_wide.effects || (!s_wide.enabled && s_blendEnabled))
+        MakeDrawTarget(&s_fps.snapshot, s_fps.width, s_fps.height);
+    if (s_fps.diag) PC_LOG("[fps-experiment] midpoint target=%dx%d blend=%d\n",
+                          s_fps.width, s_fps.height, s_fps.snapshot.sampler != NULL);
+}
+
+void PC_FpsEngineTick(const PcFpsCamera *camera, int nextY, unsigned scope,
+                      unsigned category, const char *blocked) {
+    if (s_fps.diag && blocked && blocked != s_fps.blocked)
+        PC_LOG("[fps-scene] rejected: %s\n", blocked);
+    s_fps.camera = *camera;
+    s_fps.nextY = nextY;
+    s_fps.scope = scope;
+    s_fps.category = category;
+    s_fps.blocked = blocked;
+    s_fps.armed = 1;
+    s_fps.ticks++;
+}
+
+void PC_FpsCaptureDraw(const RECT *clip, int count) {
+    DrawSurface *surface = FindSurface(clip);
+    if ((!s_fps.diag && g_pcTargetFps != 60) || !surface) return;
+    int page = surface - s_surfaces;
+    s_fps.drawPage = page;
+    int capture = s_fps.capture && PC_FpsCanCapture();
+    if (capture || s_fps.diag) s_fps.signature[page] = PC_FpsSaveCommands(page, count, capture);
+    if (!capture) {
+        s_fps.page[page].generation = 0;
+        return;
+    }
+    s_fps.page[page] = (FpsDraw){.camera = s_fps.camera, .scope = s_fps.scope,
+        .generation = s_fps.generation, .atlasVersion = s_fpsAtlasVersion, .category = s_fps.category};
+}
+
+static double FpsNow(void) {
+    return s_fps.clockTicksMs + 1000.0 * (SDL_GetPerformanceCounter() - s_fps.clockOrigin) / s_fps.frequency;
+}
+
+int PC_FpsOutOfTime(void) {
+    if (FpsNow() < s_fps.workDeadline) return 0;
+    s_fps.timedOut = 1;
+    return 1;
+}
+
+VitaGpuResult PC_FpsQueue(const RenderCtx *ctx, const RVert v[4], const RVert original[4],
+                         int r, int g, int b, int textured, int page, int clut,
+                         int semi, int abr, int panorama, int portrait, int clipCenter) {
+    VitaGpuResult result = VITA_GPU_OK;
+    if (clipCenter || (portrait && s_blending)) result = FlushWideBatch();
+    if (result != VITA_GPU_OK) return result;
+    s_fps.originalVerts = original;
+    s_fps.clipCenter = clipCenter;
+    if (portrait && textured && !semi)
+        result = PC_VitaGpuPortrait(ctx, v, r, g, b, page, clut);
+    else
+        result = PC_VitaWideQueue(ctx, v, r, g, b, textured, page, clut, semi, abr, panorama);
+    s_fps.originalVerts = NULL;
+    if (clipCenter && (result == VITA_GPU_OK || result == VITA_GPU_EMPTY)) {
+        VitaGpuResult flush = FlushWideBatch();
+        if (flush != VITA_GPU_OK) result = flush;
+    }
+    s_fps.clipCenter = 0;
+    return result;
+}
+
+static void FpsPresentTime(void) {
+    Uint64 now = SDL_GetPerformanceCounter();
+    if (s_fps.lastPresent) {
+        Uint64 gap = now - s_fps.lastPresent;
+        s_fps.gapSum += gap;
+        if (s_fps.gapMax < gap) s_fps.gapMax = gap;
+        s_fps.gapCount++;
+        unsigned ms = gap * 1000 / s_fps.frequency;
+        s_fps.gapBins[ms < 14 ? 0 : ms < 20 ? 1 : ms < 36 ? 2 : 3]++;
+    }
+    s_fps.lastPresent = now;
+}
+
+void PC_FpsNoteLimiter(unsigned elapsedMs) {
+    s_fps.limiterMs += elapsedMs;
+}
+
+#ifdef VH_VITA_RC1
+void PC_FpsResetPresentation(void) {
+    s_fps.armed = s_fps.capture = 0;
+    s_fps.page[0].generation = s_fps.page[1].generation = 0;
+    s_fps.shownPage = -1;
+    s_fps.lastOriginalMs = s_fps.phase = 0;
+    s_fps.lastPresent = 0;
+}
+#endif
+
+static void FpsReport(void) {
+    if (!s_fps.diag || !s_fps.frequency) return;
+    Uint64 now = SDL_GetPerformanceCounter(), hz = s_fps.frequency;
+    if (!s_fps.reportStart) {
+        s_fps.reportStart = now;
+#ifdef VH_VITA_RC2
+        PC_LOG("[fps-runtime] cadence reporting active gpu=%d scale=%d\n", s_enabled, PC_VitaGpuActiveScale());
+#endif
+    }
+    Uint64 elapsed = now - s_fps.reportStart;
+    if (elapsed < 4 * hz) return;
+    double perSecond = (double)hz / elapsed, ms = 1000.0 / hz;
+    PC_LOG("[fps-experiment] uniqueFPS=%.2f original=%u midGenerated=%u midPresented=%u "
+           "duplicate=%u simHz=%.2f eligible=%u scene=%u unpaired=%u camera=%u deadline=%u overrun=%u "
+           "gapMsAvg=%.2f gapMsMax=%.2f midWorkMsMax=%.2f\n",
+           perSecond * (s_fps.originals + s_fps.presented), s_fps.originals, s_fps.generated,
+           s_fps.presented, s_fps.duplicates, perSecond * s_fps.ticks, s_fps.eligible,
+           s_fps.ineligible, s_fps.unpaired, s_fps.cameraReject, s_fps.deadlineReject, s_fps.overruns,
+           s_fps.gapCount ? ms * s_fps.gapSum / s_fps.gapCount : 0.0, ms * s_fps.gapMax,
+           ms * s_fps.workMax);
+    for (int i = 1; i < VITA_GPU_REASON_COUNT; ++i) {
+        if (!s_fps.rejects[i]) continue;
+        const char *reason = WideGpuReason(i);
+        if (i == VITA_GPU_ATLAS) reason = "texture unavailable within atlas budget";
+        if (i == VITA_GPU_STATE) reason = "unsupported camera projection";
+        if (i == VITA_GPU_EMPTY) reason = "no distinct visible motion";
+        if (i == VITA_GPU_FPS_BACKDROP) reason = "no safely reconstructable backing layer";
+        if (i == VITA_GPU_PACKET) reason = "unsupported midpoint packet";
+        if (i == VITA_GPU_BLEND_SHAPE) reason = "unsupported midpoint blend shape";
+        PC_LOG("[fps-reject] %s count=%u\n", reason, s_fps.rejects[i]);
+    }
+    if (s_fps.presented || s_fps.atlasReused || s_fps.atlasRefill) {
+        const unsigned *f = s_fps.features;
+        PC_LOG("[fps-coverage] terrain=%u cursor=%u unit=%u celMotion=%u effect=%u ui=%u "
+               "dialogue=%u cutscene=%u combat=%u transform=%u blend=%u camera=%u atlasHistory=%u atlasRefill=%u\n",
+               f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11],
+               s_fps.atlasReused, s_fps.atlasRefill);
+    }
+    unsigned flip[4];
+    for (unsigned i = 0; i < SDL_arraysize(flip); ++i)
+        flip[i] = __atomic_exchange_n(&s_fpsFlipGaps[i], 0, __ATOMIC_RELAXED);
+    PC_LOG("[fps-budget] target=%dx%d nativeUs=%llu/%u prepareUs=%llu stageUs=%llu submitUs=%llu "
+           "queueUs=%llu/%u limiterMs=%u midSleepUs=%llu gpuFinishUs=%llu workerBusy=%u "
+           "phase=%u work=%u submit=%u adaptive=%u presentGapBins=%u/%u/%u/%u "
+           "queueVblankGaps=%u/%u/%u/%u flipVblankGaps=%u/%u/%u/%u cpuMHz=%d gpuMHz=%d\n",
+           s_fps.width ? s_fps.width : WIDTH * s_fps.scale + (s_wide.enabled ? 2 * s_wide.wing : 0),
+           s_fps.height ? s_fps.height : HEIGHT * s_fps.scale, s_fps.nativeUs, s_fps.nativeFrames,
+           s_fps.prepUs, s_fps.stageUs, s_fps.submitUs, s_fps.queueUs, s_fps.queueCount,
+           s_fps.limiterMs, s_fps.idleUs, s_fps.syncUs,
+           s_fps.workerMiss, s_fps.phaseMiss, s_fps.workMiss, s_fps.submitMiss, s_fps.adaptiveSkip,
+           s_fps.gapBins[0], s_fps.gapBins[1], s_fps.gapBins[2], s_fps.gapBins[3],
+           s_fps.queueGap[0], s_fps.queueGap[1], s_fps.queueGap[2], s_fps.queueGap[3],
+           flip[0], flip[1], flip[2], flip[3], scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency());
+    s_fps.nativeUs = s_fps.prepUs = s_fps.stageUs = s_fps.submitUs = s_fps.queueUs = s_fps.idleUs = s_fps.syncUs = 0;
+    s_fps.limiterMs = 0;
+    s_fps.workerMiss = s_fps.phaseMiss = s_fps.workMiss = s_fps.submitMiss = s_fps.adaptiveSkip = 0;
+    s_fps.nativeFrames = s_fps.queueCount = 0;
+    memset(s_fps.gapBins, 0, sizeof(s_fps.gapBins));
+    memset(s_fps.queueGap, 0, sizeof(s_fps.queueGap));
+    s_fps.atlasReused = s_fps.atlasRefill = 0;
+    memset(s_fps.features, 0, sizeof(s_fps.features));
+    s_fps.reportStart = now;
+    s_fps.gapSum = s_fps.gapMax = s_fps.workMax = 0;
+    s_fps.gapCount = s_fps.originals = s_fps.generated = s_fps.presented = s_fps.duplicates = 0;
+    s_fps.ticks = s_fps.eligible = s_fps.ineligible = s_fps.unpaired = s_fps.cameraReject = 0;
+    s_fps.deadlineReject = s_fps.overruns = 0;
+    memset(s_fps.rejects, 0, sizeof(s_fps.rejects));
+}
+
+static int FpsCenterReady(int page) {
+    return s_fps.scale == 2 ? s_hiresEnabled && s_surfaces[page].hires.valid : s_surfaces[page].valid;
+}
+
+static int FpsPair(int older, int newer) {
+    if (older < 0 || newer < 0 || older == newer || s_fps.scale != PC_VitaGpuActiveScale() ||
+        !FpsCenterReady(older) || !FpsCenterReady(newer)) return 0;
+    const FpsDraw *a = &s_fps.page[older], *b = &s_fps.page[newer];
+    return a->generation && a->generation + 1 == b->generation &&
+           b->generation == s_fps.generation && a->generation == s_fps.pageDraw[older] &&
+           b->generation == s_fps.pageDraw[newer] && a->scope == b->scope && a->wide == b->wide;
+}
+
+static void FpsKick(int newer) {
+    int older = newer ^ 1;
+    if (s_fps.suspended || s_fps.cooldown || !FpsPair(older, newer) ||
+        s_fps.signature[older] == s_fps.signature[newer]) return;
+    const PcFpsCamera *a = &s_fps.page[older].camera, *b = &s_fps.page[newer].camera;
+    PcFpsProjection projection;
+    int camera = s_fps.page[older].category & PC_FPS_SCREEN_SPACE ? 2 :
+                 PC_FpsProjection(a, b, &projection);
+    PC_FpsPrepareAsync(older, newer, s_fps.generation, camera == 1 ? &projection : NULL,
+                       camera ? PC_FpsAngleDelta(a->yaw, b->yaw) : 0,
+                       camera ? PC_FpsAngleDelta(a->pitch, b->pitch) : 0, s_fps.page[older].wide);
+}
+
+static void FpsCooldown(void) {
+    s_fps.overruns++;
+    s_fps.cooldown = 4;
+}
+
+void PC_FpsWaitForOriginalTick(double deadline, double vblankMs, int eligible) {
+    FpsReport();
+    if (g_pcTargetFps != 60) return;
+    s_fps.capture = s_fps.armed && s_fps.scope && eligible && s_fps.target.texture &&
+                    !s_fps.disabled && !PC_OverlayIsOpen() && !TrcRecording() && !TrcReplaying();
+    if (s_fps.armed && !s_fps.capture) s_fps.ineligible++;
+    s_fps.armed = 0;
+    if (!s_fps.capture) {
+        s_fps.page[0].generation = s_fps.page[1].generation = 0;
+        return;
+    }
+    s_fps.eligible++;
+    if (s_fps.suspended) {
+        s_fps.adaptiveSkip++;
+        s_fps.capture = 0;
+        return;
+    }
+
+    const RECT nextRect = {0, s_fps.nextY, WIDTH, HEIGHT};
+    const DrawSurface *next = FindSurface(&nextRect);
+    int older = s_fps.shownPage;
+    int newer = next ? next - s_surfaces : -1;
+    if (!s_affineEnabled || !FpsPair(older, newer) ||
+        s_fps.page[older].scope != s_fps.scope || s_fps.page[older].wide != s_fps.shownWide ||
+        s_fps.page[older].generation != s_fps.seen[older]) {
+        s_fps.unpaired++;
+        return;
+    }
+    if (s_fps.signature[older] == s_fps.signature[newer]) {
+        s_fps.rejects[VITA_GPU_EMPTY]++;
+        return;
+    }
+
+    /* The nominal tick deadline defines the slot. Actual present times
+     * only steer a bounded phase estimate and reject too-short gaps. */
+    s_fps.clockTicksMs = SDL_GetTicks();
+    s_fps.clockOrigin = SDL_GetPerformanceCounter();
+    double middle = PC_FpsSlot(deadline, vblankMs, s_fps.lastOriginalMs, &s_fps.phase);
+    s_fps.workCost *= 0.96;
+    s_fps.presentCost *= 0.92;
+    double submitBy = PC_FpsSubmitBy(middle, deadline, SDL_min(5.0, s_fps.presentCost));
+    if (s_fps.cooldown || middle > submitBy || middle < s_fps.lastOriginalMs + 11.0) {
+        if (s_fps.cooldown) s_fps.cooldown--;
+        s_fps.phaseMiss++;
+        s_fps.deadlineReject++;
+        return;
+    }
+    s_fps.workDeadline = SDL_min(middle + 1.5, submitBy - 0.75);
+    if (FpsNow() + SDL_max(1.0, s_fps.workCost) > s_fps.workDeadline) {
+        s_fps.workMiss++;
+        s_fps.deadlineReject++;
+        return;
+    }
+
+    const PcFpsCamera *a = &s_fps.page[older].camera, *b = &s_fps.page[newer].camera;
+    PcFpsProjection projection;
+    int camera = s_fps.page[older].category & PC_FPS_SCREEN_SPACE ? 2 :
+                 PC_FpsProjection(a, b, &projection);
+    if (!camera) s_fps.cameraReject++;
+    s_fps.timedOut = 0;
+    unsigned motion = 0, prepUs = 0;
+    VitaGpuResult result;
+    if (!PC_FpsReady(older, newer, s_fps.generation, camera == 1 ? &projection : NULL,
+                     camera ? PC_FpsAngleDelta(a->yaw, b->yaw) : 0,
+                     camera ? PC_FpsAngleDelta(a->pitch, b->pitch) : 0,
+                     s_fps.shownWide, &result, &motion, &prepUs)) {
+        s_fps.workerMiss++;
+        return;
+    }
+    s_fps.prepUs += prepUs;
+    if (s_fps.timedOut) {
+        s_fps.workMiss++;
+        s_fps.deadlineReject++;
+        return;
+    }
+    if (result != VITA_GPU_OK) {
+        s_fps.rejects[result]++;
+        return;
+    }
+
+    Uint64 start = SDL_GetPerformanceCounter();
+    DrawSurface *savedDraw = s_draw;
+    s_draw = &s_surfaces[older];
+    s_fps.active = s_wide.staging = 1;
+    s_fps.painted = 0;
+    s_fps.replayVersion = s_fps.page[older].atlasVersion;
+    s_fps.uploadPixels = 0;
+    ResetWideBatch();
+    result = PC_FpsStagePrepared();
+    if (result == VITA_GPU_OK) result = FlushWideBatch();
+    ResetWideBatch();
+    s_fps.active = s_wide.staging = 0;
+    s_draw = savedDraw;
+    if (!PC_VitaGpuPrepareDisplay()) result = VITA_GPU_SUBMIT;
+    Uint64 work = SDL_GetPerformanceCounter() - start;
+    s_fps.stageUs += work * 1000000 / s_fps.frequency;
+    if (work > s_fps.workMax) s_fps.workMax = work;
+    double workMs = 1000.0 * work / s_fps.frequency;
+    if (result == VITA_GPU_OK || s_fps.timedOut)
+        s_fps.workCost = SDL_max(SDL_min(9.0, workMs), s_fps.workCost * 0.8);
+    if (FpsNow() >= deadline) {
+        FpsCooldown();
+        return;
+    }
+    if (s_fps.timedOut) {
+        s_fps.workMiss++;
+        s_fps.deadlineReject++;
+        return;
+    }
+    if (result != VITA_GPU_OK || !s_fps.painted) {
+        s_fps.rejects[result == VITA_GPU_OK ? VITA_GPU_EMPTY : result]++;
+        if (result == VITA_GPU_SUBMIT) {
+            s_fps.disabled = 1;
+            PC_LOG("[fps-experiment] midpoint submission failed: %s\n", SDL_GetError());
+        }
+        return;
+    }
+    s_fps.generated++;
+    s_fps.workDeadline = submitBy;
+
+    int width = WIDTH * s_fps.scale;
+    const SDL_Rect left = {0, 0, s_fps.wing, s_fps.height};
+    const SDL_Rect center = {s_fps.wing, 0, width, s_fps.height};
+    const SDL_Rect right = {s_fps.wing + width, 0, s_fps.wing, s_fps.height};
+    const SDL_Rect nativeDst = {117, 0, 725, 544};
+    SDL_Texture *texture = s_fps.target.texture;
+    SDL_SetRenderDrawColor(s_renderer, 0, 0, 0, 255);
+    if (SDL_RenderClear(s_renderer) ||
+        (s_fps.shownWide ? !ComposeWide(texture, texture, &center, &left, &right) :
+                          SDL_RenderCopy(s_renderer, texture, &center, &nativeDst))) {
+        s_fps.rejects[VITA_GPU_SUBMIT]++;
+        return;
+    }
+    double now = FpsNow();
+    if (now + 0.20 < middle) {
+        unsigned sleepUs = (unsigned)((middle - now - 0.15) * 1000.0);
+        Uint64 sleep = sceKernelGetProcessTimeWide();
+        sceKernelDelayThread(sleepUs);
+        s_fps.idleUs += sceKernelGetProcessTimeWide() - sleep;
+    }
+    if (PC_FpsOutOfTime()) {
+        s_fps.submitMiss++;
+        s_fps.deadlineReject++;
+        return;
+    }
+    Uint64 submit = sceKernelGetProcessTimeWide();
+    s_gpuIdle = 0;
+#ifdef VH_VITA_RC2
+    { extern void PC_DrawBattleSpeedBadge(void); PC_DrawBattleSpeedBadge(); }
+#endif
+    SDL_RenderPresent(s_renderer);
+    Uint64 us = sceKernelGetProcessTimeWide() - submit;
+    s_fps.submitUs += us;
+    s_fps.presentCost = SDL_max(us * 0.001, s_fps.presentCost * 0.85);
+    s_fps.presented++;
+    unsigned coverage = motion | s_fps.page[older].category | s_fps.page[newer].category;
+    if (camera == 1 && (motion & PC_FPS_TERRAIN)) coverage |= PC_FPS_CAMERA;
+    for (unsigned i = 0; i < SDL_arraysize(s_fps.features); ++i)
+        s_fps.features[i] += (coverage >> i) & 1u;
+    if (s_fps.diag) FpsPresentTime();
+    if (FpsNow() >= deadline) FpsCooldown();
 }
 #endif
 
@@ -3128,7 +3806,30 @@ int PC_VitaGpuPresent(const RECT *rect) {
     extern void PC_GpuDrawSlowOverlay(SDL_Renderer *renderer);
     PC_GpuDrawSlowOverlay(s_renderer);
 #endif
+#ifdef VH_VITA_RC1
+    extern void PC_DrawBattleSpeedBadge(void);
+    PC_DrawBattleSpeedBadge();
+#endif
     SDL_RenderPresent(s_renderer);
+#ifdef VH_VITA_60FPS
+    if (g_pcTargetFps == 60 || s_fps.diag) {
+        int page = surface - s_surfaces;
+        unsigned generation = s_fps.pageDraw[page];
+        s_fps.shownPage = page;
+        s_fps.shownWide = wide > 0;
+        s_fps.lastOriginalMs = SDL_GetTicks();
+        if (generation) {
+            unsigned signature = s_fps.signature[page];
+            if (generation == s_fps.seen[page] ||
+                (s_fps.signatureValid && signature == s_fps.lastSignature)) s_fps.duplicates++;
+            else s_fps.originals++;
+            s_fps.seen[page] = generation;
+            s_fps.lastSignature = signature;
+            s_fps.signatureValid = 1;
+        }
+        if (s_fps.diag) FpsPresentTime();
+    }
+#endif
 #ifdef VH_SPU_ASYNC
     PC_MulticorePresented();
 #endif
@@ -3137,6 +3838,13 @@ int PC_VitaGpuPresent(const RECT *rect) {
 }
 
 void PC_VitaGpuFrameStart(void) {
+#ifdef VH_VITA_60FPS
+    if (g_pcTargetFps == 60 || s_fps.diag) {
+        if (s_fps.diag || s_fps.adaptive) s_fps.frameStart = sceKernelGetProcessTimeWide();
+        ++s_fps.generation;
+        s_fps.drawPage = -1;
+    }
+#endif
 #ifdef VH_VITA_FAST_GAMEPLAY
     if (s_gameFastTargets != g_vitaGpuSchedule) {
         s_gameFastTargets = g_vitaGpuSchedule;
@@ -3160,6 +3868,33 @@ void PC_VitaGpuSoftwareDraw(unsigned count) {
 }
 
 void PC_VitaGpuFrameEnd(void) {
+#ifdef VH_VITA_60FPS
+    if (g_pcTargetFps == 60 || s_fps.diag) {
+        int page = s_fps.drawPage;
+        if (page >= 0 && (s_stats.usedGpu || s_stats.usedCpu)) {
+            s_fps.pageDraw[page] = s_fps.generation;
+            s_fps.page[page].wide = s_wide.scope && s_wide.valid[page] == s_wide.scope;
+            if (s_fps.capture && s_fps.page[page].generation == s_fps.generation) FpsKick(page);
+        }
+        s_fps.capture = 0;
+        if (s_fps.frameStart) {
+            unsigned work = sceKernelGetProcessTimeWide() - s_fps.frameStart;
+            s_fps.nativeUs += work;
+            s_fps.nativeFrames++;
+            if (s_fps.adaptive) {
+                if (work > 25000) {
+                    s_fps.recovery = 0;
+                    if (++s_fps.slow >= 3) s_fps.suspended = 1;
+                } else {
+                    s_fps.slow = 0;
+                    if (s_fps.suspended && work < 17000 && ++s_fps.recovery >= 24)
+                        s_fps.suspended = s_fps.recovery = 0;
+                    if (work >= 17000) s_fps.recovery = 0;
+                }
+            }
+        }
+    }
+#endif
 #ifdef VH_VITA_WIDESCREEN
     s_wide.drawing = 0;
 #endif
@@ -3171,7 +3906,7 @@ void PC_VitaGpuFrameEnd(void) {
     static const char *const reasons[] = {
         "", "dither", "wrapped texture", "framebuffer feedback", "atlas", "vertex capacity", "short run", "submission error",
         "draw state", "packet", "ABR0", "ABR1", "ABR2", "ABR3",
-        "blend unavailable", "blend geometry", "folded quad", "overlapping blend batch", "empty", "local effects patch"
+        "blend unavailable", "blend geometry", "folded quad", "overlapping blend batch", "empty", "local effects patch", "missing interpolation backing layer"
     };
     if (!s_enabled) return;
     s_stats.gpuFrames += s_stats.usedGpu;
