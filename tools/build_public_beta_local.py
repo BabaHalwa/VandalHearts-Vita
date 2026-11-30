@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 
 
@@ -79,6 +80,10 @@ def main():
         project, build = work / "source", work / "build"
         assemble(repo, project)
         v020 = (project / "platform/pc/vita-v0.2.0-notice.txt").is_file()
+        credit = project / "platform/pc/packaging/vita-beta/card_2.mp3"
+        if v020 and credit.is_file():
+            subprocess.run([sys.executable, str(ROOT / "tools/convert_vita_credit.py"),
+                            str(credit), str(credit.with_name("card.wav"))], check=True)
         variant = ["-DVH_VITA_V020=ON" if v020 else "-DVH_VITA_PUBLIC_BETA=ON"]
         if args.livearea:
             if not v020:

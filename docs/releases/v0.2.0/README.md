@@ -39,6 +39,12 @@ export VITASDK=/path/to/vitasdk
 python3 tools/build_public_beta_local.py --game-source /path/to/pc-port --work /path/to/new-build
 ```
 
+The builder converts the authorized credit MP3 to 16-bit PCM using libsndfile with MP3 support and includes it by default. To convert it directly, run:
+
+```sh
+python3 tools/convert_vita_credit.py platform/pc/packaging/vita-beta/card_2.mp3 card.wav
+```
+
 The VPK is at `build/VandalHearts.vpk` inside the work directory. The kit generates placeholder LiveArea art. For a local build with approved artwork, pass `--livearea /path/to/art` containing `icon0.png`, `pic0.png`, `bg.png`, `bg0.png`, `startup.png` and `template.xml`.
 
 ## Troubleshooting
